@@ -209,7 +209,38 @@ print(open("bench/FAILURES.md").read())
 """)
 
 md("""
-## 9. Use it on your own project
+## 9. The same checks in a browser, and for coding agents
+
+`export_studio` writes one HTML file that runs Relate compiled to WebAssembly. It stores the graph
+in the browser's OPFS, rebuilds each fork in the page, and replays every gate query to confirm the
+browser engine returns the native rows. Download the file and open it from any https host (GitHub
+Pages works), or see the hosted copy linked in the README.
+
+`forkproof mcp -w <project>` serves the same checks to Kiro, Claude Code, or Cursor over MCP.
+The cell below talks to that server directly to show what an agent receives.
+""")
+
+code("""
+from forkproof.studio import export_studio
+print(export_studio(ws, [s.proposal for s in scenarios()], "site/index.html"))
+
+import json, subprocess
+from forkproof.demo import NAIVE_REVENUE_SQL
+msgs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "notebook", "version": "0"}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "forkproof_fix_sql", "arguments": {"sql": NAIVE_REVENUE_SQL, "metric": "net_revenue"}}},
+]
+out = subprocess.run([sys.executable, "-m", "forkproof.cli", "mcp", "-w", str(root)], input="\\n".join(json.dumps(m) for m in msgs) + "\\n",
+                     capture_output=True, text=True, timeout=300).stdout.splitlines()
+reply = json.loads(out[-1])["result"]["structuredContent"]
+for r in reply["rounds"]:
+    print(f"round {r['round']}: {r['status']} {r['findings']}")
+print(reply["final_sql"])
+""")
+
+md("""
+## 10. Use it on your own project
 
 Point `Workspace` at a directory with any of these:
 

@@ -455,7 +455,10 @@ def _sha(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", " ", text).encode("utf-8")).hexdigest()[:16]
 
 
-def code_batch(files: Dict[str, str], policy: Optional[Dict[str, Any]] = None, rev: str = "base") -> Tuple[Batch, Dict[str, Any]]:
+def code_batch(files: Dict[str, str], policy: Optional[Dict[str, Any]] = None, rev: str = "base",
+               external_functions: Optional[Dict[str, str]] = None) -> Tuple[Batch, Dict[str, Any]]:
+    """``external_functions`` maps symbol -> uid for functions outside ``files``
+    (the unchanged base code), so calls from changed files into them resolve."""
     policy = {**DEFAULT_POLICY, **(policy or {})}
     guards = _guard_names(policy)
     prefix = "" if rev == "base" else f"{rev}|"
@@ -528,7 +531,7 @@ def code_batch(files: Dict[str, str], policy: Optional[Dict[str, Any]] = None, r
                         target = _sql_target(text) if kind == "db_write" else call
                         sig = f"{fn.qualname}|{kind}|{target or call}"
                         m_uid = batch.node(f"{prefix}mut:{path}#{fn.qualname}:{blk.idx}", "StateMutation", kind=kind,
-                                           call=call, target=target, sig=sig, rev=rev,
+                                           call=call, target=target, sig=sig, rev=rev, effect=f"{kind}|{target or call}",
                                            requires_auth=bool(fn.route and fn.route["method"] in policy["route_mutating_methods"]) or kind in {"payment", "db_write"})
                         batch.rel(b_uid, "MUTATES", m_uid)
                     if (_SQL_CALL.search(text) or _SHELL_CALL.search(text)) and _string_args_interpolated(blk.scan, fn.lang):
@@ -554,7 +557,7 @@ def code_batch(files: Dict[str, str], policy: Optional[Dict[str, Any]] = None, r
                                        sig=f"{fn.qualname}|swallow", source_span=f"{path}:{blk.start_line}", rev=rev)
                     batch.rel(b_uid, "SINKS_TO", e_uid)
     for b_uid, callee in pending_calls:
-        target = fn_index.get(callee)
+        target = fn_index.get(callee) or (external_functions or {}).get(callee)
         if target and not b_uid.startswith(target.replace("fn:", "bb:") + ":"):
             batch.rel(b_uid, "CALLS", target)
     return batch, coverage

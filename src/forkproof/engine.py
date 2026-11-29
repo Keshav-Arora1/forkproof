@@ -225,7 +225,10 @@ class Workspace:
             notes["filter_evidence"] = self._filter_evidence(g, proposal, analysis, ctx.proposal_uid, known_metrics)
             return
         if isinstance(proposal, CodeChange):
-            batch, cov = code_batch(proposal.files, self.policy, rev=ctx.rev)
+            external = {r["s"]: r["u"] for r in g.run(
+                "MATCH (f:Function {rev: 'base'}) WHERE NOT f.file_path IN $files RETURN f.symbol AS s, f.uid AS u",
+                {"files": list(proposal.files)})}
+            batch, cov = code_batch(proposal.files, self.policy, rev=ctx.rev, external_functions=external)
             g.write(batch)
             ctx.changed_files = sorted(set(ctx.changed_files) | set(proposal.files))
             notes["code_coverage"] = cov

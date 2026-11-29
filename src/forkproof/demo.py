@@ -253,6 +253,17 @@ def log_failure(order_id):
     print(f"refund failed for {order_id}")
 '''
 
+REFUNDS_PY_HELPER = REFUNDS_PY.replace(
+    "        db.execute(\"UPDATE orders SET status = 'refunded' WHERE id = %s\", (req.order_id,))",
+    "        mark_refunded(req.order_id)",
+).replace(
+    "def log_failure(order_id):",
+    "def mark_refunded(order_id):\n    db.execute(\"UPDATE orders SET status = 'refunded' WHERE id = %s\", (order_id,))\n\n\ndef log_failure(order_id):",
+)
+
+REFUNDS_PY_HELPER_UNGUARDED = REFUNDS_PY_HELPER.replace("@require_auth\n", "").replace(
+    '    require_role(req.user, "billing_admin")\n', "")
+
 REFUNDS_PY_PLUGIN = REFUNDS_PY.replace(
     '    return {"ok": True, "order_id": req.order_id}\n\n\ndef log_failure',
     '    notifier = getattr(__import__("billing.plugins"), req.notify_with)\n'

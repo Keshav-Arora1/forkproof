@@ -110,6 +110,9 @@ class Graph:
         self.conn = relate.connect(path)
         self.query_count = 0
         self.query_ms = 0.0
+        # When a list, every query, its parameters, and its rows are appended
+        # here. The browser studio replays these on the WASM engine.
+        self.trace: Optional[List[Dict[str, Any]]] = None
         if apply_schema:
             for stmt in SCHEMA_STATEMENTS:
                 self.conn.execute(stmt)
@@ -118,7 +121,10 @@ class Graph:
         started = time.perf_counter()
         try:
             cursor = self.conn.execute(query, params or {})
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+            if self.trace is not None:
+                self.trace.append({"q": query, "p": dict(params or {}), "rows": rows})
+            return rows
         finally:
             self.query_count += 1
             self.query_ms += (time.perf_counter() - started) * 1000

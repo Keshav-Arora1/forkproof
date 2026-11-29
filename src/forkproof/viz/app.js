@@ -86,10 +86,12 @@
     return idx;
   }
 
-  function tween(obj, key, to, ms, done) {
+  function tween(obj, key, to, ms, done, alive) {
+    if (alive && !alive()) return;
     if (REDUCED || ms <= 0) { obj[key] = to; if (done) done(); return; }
     var from = obj[key], t0 = performance.now();
     function step(now) {
+      if (alive && !alive()) return;
       var t = Math.min(1, (now - t0) / ms);
       var e = 1 - Math.pow(1 - t, 3);
       obj[key] = from + (to - from) * e;
@@ -231,8 +233,9 @@
     this.tip.style.opacity = 1;
   };
   Stage.prototype.show = function (v, onDone) {
-    var self = this;
-    if (!v || !v.witness) { this.witness = null; tween(this.state, "dim", 0, 160); tween(this.state, "split", this.opts.single ? 0 : 1, 280); this.animate(320, onDone); return; }
+    var self = this, gen = this.gen = (this.gen || 0) + 1;
+    var alive = function () { return self.gen === gen; };
+    if (!v || !v.witness) { this.witness = null; tween(this.state, "dim", 0, 160, null, alive); tween(this.state, "split", this.opts.single ? 0 : 1, 280, null, alive); this.animate(320, onDone); return; }
     var relKey = {}, nodeSet = {};
     v.witness.rels.forEach(function (r) { relKey[r[0] + "|" + r[1] + "|" + r[2]] = true; });
     v.witness.nodes.forEach(function (id) { nodeSet[id] = true; });
@@ -259,9 +262,9 @@
     if (!this.opts.single) this.state.split = Math.min(this.state.split, 0.0);
     tween(this.state, "split", this.opts.single ? 0 : 1, 280, function () {
       tween(self.state, "dim", 1, 200, function () {
-        tween(self.state, "pulse", v.witness.rels.length, Math.min(2400, 240 * v.witness.rels.length + 1), onDone);
-      });
-    });
+        tween(self.state, "pulse", v.witness.rels.length, Math.min(2400, 240 * v.witness.rels.length + 1), onDone, alive);
+      }, alive);
+    }, alive);
     this.animate(280 + 200 + Math.min(2400, 240 * v.witness.rels.length) + 120);
   };
   Stage.prototype.animate = function (ms, done) {
@@ -337,7 +340,8 @@
     if (v.sql) { var d0 = el("details"); d0.appendChild(el("summary", { text: "Proposed SQL" })); d0.appendChild(el("pre", { text: v.sql })); box.appendChild(d0); }
     if (v.witness) {
       var d = el("details", v.status === "BLOCK" ? { open: "" } : null);
-      d.appendChild(el("summary", { text: "Witness in .gram (" + v.witness.nodes.length + " nodes, " + v.witness.rels.length + " edges, minimized from " + v.witness.from + (v.witness.lossless ? ", re-verified" : "") + ")" }));
+      var plural = function (n, w) { return n + " " + w + (n === 1 ? "" : "s"); };
+      d.appendChild(el("summary", { text: "Witness in .gram (" + plural(v.witness.nodes.length, "node") + ", " + plural(v.witness.rels.length, "edge") + ", minimized from " + v.witness.from + (v.witness.lossless ? ", re-verified" : "") + ")" }));
       d.appendChild(el("pre", { text: v.witness.gram }));
       box.appendChild(d);
     }
@@ -406,14 +410,16 @@
     stage.extras = extras;
     root.__fpStage = stage;
     stage.draw();
-    var buttons = [];
+    var buttons = [], selectToken = 0;
     function select(i, focus) {
+      var token = ++selectToken;
       buttons.forEach(function (b, j) { b.setAttribute("aria-selected", j === i ? "true" : "false"); b.tabIndex = j === i ? 0 : -1; });
       if (focus) buttons[i].focus();
       var v = data.verdicts[i];
       detailHost.innerHTML = ""; detailHost.appendChild(detail(v));
+      if (window.FORKPROOF_EXTEND) window.FORKPROOF_EXTEND(detailHost.firstChild, i, v);
       stampEl.classList.remove("on"); panes.classList.add("split");
-      stage.show(v, function () { stamp(stampEl, v); stampEl.classList.add("on"); });
+      stage.show(v, function () { if (token !== selectToken) return; stamp(stampEl, v); stampEl.classList.add("on"); });
       if (REDUCED) { stamp(stampEl, v); stampEl.classList.add("on"); }
     }
     data.verdicts.forEach(function (v, i) {
@@ -428,6 +434,8 @@
       });
       buttons.push(b); list.appendChild(b);
     });
+    root.__fpSelect = select;
+    if (window.FORKPROOF_AFTER_MOUNT) window.FORKPROOF_AFTER_MOUNT(root);
     if (buttons.length) select(0, false);
     else detailHost.appendChild(el("p", { "class": "fp-empty", text: "No proposals verified yet. Run ws.verify(...) and pass the verdicts to report_html." }));
   };

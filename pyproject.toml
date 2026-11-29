@@ -34,5 +34,5 @@ forkproof = "forkproof.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-forkproof = ["viz/*.html", "viz/*.js", "viz/*.css"]
+forkproof = ["viz/*.js", "viz/*.css", "studio/*.js", "studio/*.css"]
 

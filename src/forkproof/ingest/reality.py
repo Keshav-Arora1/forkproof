@@ -99,7 +99,7 @@ def profile_tables(con: duckdb.DuckDBPyConnection, tables: Iterable[str], spec: 
     declared = onto.get("tables") or {}
     batch = Batch()
     present = set(tables)
-    for tname in present:
+    for tname in sorted(present):
         row_count = con.execute(f"SELECT COUNT(*) FROM {_q(tname)}").fetchone()[0]
         tdef = declared.get(tname) or {}
         stats: Dict[str, Any] = {"table": tname, "row_count": int(row_count), "soft_deleted_ratio": 0.0, "soft_deleted_rows": 0}

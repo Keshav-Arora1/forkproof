@@ -149,6 +149,8 @@ def generate_cases(n_core: int = 150, seed: int = 20261111) -> List[Case]:
         ("C5_harmless_safe", "SAFE", [], lambda: refunds.replace('return {"ok": True, "order_id": req.order_id}', 'return {"ok": True, "order_id": req.order_id, "v": 2}')),
         ("C5_logging_safe", "SAFE", [], lambda: refunds.replace("        log_failure(req.order_id)\n", "        log_failure(req.order_id)\n        print('refund error')\n")),
         ("C5_rename_safe", "SAFE", [], lambda: refunds.replace("REFUND_WINDOW_DAYS", "WINDOW_DAYS")),
+        ("C6_write_moved_to_helper_safe", "SAFE", [], lambda: D.REFUNDS_PY_HELPER),
+        ("C6_write_moved_to_helper_unguarded", "BLOCK", ["AUTH_GUARD_DROPPED"], lambda: D.REFUNDS_PY_HELPER_UNGUARDED),
     ]
     ts_variants = [
         ("C1_ts_all_middleware_dropped", "BLOCK", ["AUTH_GUARD_DROPPED"], lambda: D.ROUTES_TS_BROKEN),

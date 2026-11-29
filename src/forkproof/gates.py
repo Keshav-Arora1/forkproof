@@ -192,18 +192,44 @@ def gate_reality(g: Graph, ctx: GateContext) -> List[Finding]:
 
 # --------------------------------------------------------------- G2 control flow
 
-_UNGUARDED_PATHS = """
+# Paths run from a function's entry through its own blocks and, via CALLS,
+# into helpers (CALLS -> Function -> ENTRY_BLOCK), so moving a write into a
+# helper does not hide it. ``$any`` turns the guard filter off to compute
+# plain reachability.
+_REACH = """
 MATCH (f:Function {rev: $rev})-[:ENTRY_BLOCK]->(e:BasicBlock)
-WHERE f.file_path IN $files AND NOT EXISTS { (e)-[:GUARDED_BY]->(:AuthGuard) }
-MATCH p = SHORTEST 1 (e)(()-[:FLOWS_TO]->(n:BasicBlock WHERE NOT EXISTS { (n)-[:GUARDED_BY]->(:AuthGuard) }))*(b:BasicBlock)-[:MUTATES]->(m:StateMutation)
-RETURN f.uid AS f, f.qualname AS fn, f.file_path AS file, m.uid AS m, m.sig AS sig, m.kind AS kind, m.call AS call,
-       m.requires_auth AS requires_auth, [x IN nodes(p) | x.uid] AS path,
-       [x IN nodes(p) WHERE x:BasicBlock | x.start_line] AS lines
+WHERE f.file_path IN $files AND ($any OR NOT EXISTS { (e)-[:GUARDED_BY]->(:AuthGuard) })
+MATCH p = SHORTEST 1 (e)(()-[:FLOWS_TO|CALLS|ENTRY_BLOCK]->(n WHERE (n:BasicBlock OR n:Function)
+      AND ($any OR NOT EXISTS { (n)-[:GUARDED_BY]->(:AuthGuard) })))*(b:BasicBlock)-[:MUTATES]->(m:StateMutation)
+RETURN f.uid AS f, f.qualname AS fn, f.file_path AS file, m.uid AS m, m.effect AS effect, m.kind AS kind,
+       m.call AS call, m.requires_auth AS requires_auth, b.uid AS b, b.fn_uid AS host,
+       [x IN nodes(p) | x.uid] AS path, [x IN nodes(p) WHERE x:BasicBlock | x.start_line] AS lines
+"""
+
+_ESCAPES_GUARD = """
+MATCH (f:Function {uid: $f})-[:ENTRY_BLOCK]->(e:BasicBlock)
+WHERE NOT EXISTS { (e)-[:GUARDED_BY]->(:AuthGuard {name: $g}) }
+MATCH p = SHORTEST 1 (e)(()-[:FLOWS_TO|CALLS|ENTRY_BLOCK]->(n WHERE (n:BasicBlock OR n:Function)
+      AND NOT EXISTS { (n)-[:GUARDED_BY]->(:AuthGuard {name: $g}) }))*(b:BasicBlock)-[:MUTATES]->(m:StateMutation {uid: $m})
+RETURN [x IN nodes(p) | x.uid] AS path LIMIT 1
+"""
+
+_GUARDS_ON_THE_WAY = """
+MATCH (f:Function {uid: $f})-[:ENTRY_BLOCK]->(:BasicBlock)-[:FLOWS_TO|CALLS|ENTRY_BLOCK*0..80]->(x)-[:GUARDED_BY]->(a:AuthGuard)
+RETURN DISTINCT a.name AS name, a.uid AS uid
 """
 
 
-def _rows_by_sig(g: Graph, query: str, rev: str, files: List[str]) -> Dict[str, dict]:
-    return {r["sig"]: r for r in g.run(query, {"rev": rev, "files": files})}
+def _pairs(g: Graph, rev: str, files: List[str], any_path: bool) -> Dict[str, dict]:
+    out = {}
+    for r in g.run(_REACH, {"rev": rev, "files": files, "any": any_path}):
+        out.setdefault(f"{r['fn']}|{r['effect']}", r)
+    return out
+
+
+def _where(r: dict) -> str:
+    host = (r.get("host") or "").split("#")[-1]
+    return f" (inside helper {host})" if host and host != r["fn"] else ""
 
 
 def gate_cfg(g: Graph, ctx: GateContext) -> List[Finding]:
@@ -211,69 +237,62 @@ def gate_cfg(g: Graph, ctx: GateContext) -> List[Finding]:
         return []
     files = ctx.changed_files
     out: List[Finding] = []
-    base_unguarded = _rows_by_sig(g, _UNGUARDED_PATHS, "base", files)
-    prop_unguarded = _rows_by_sig(g, _UNGUARDED_PATHS, ctx.rev, files)
-    base_muts = {r["sig"]: r for r in g.run(
-        "MATCH (b:BasicBlock {rev: 'base'})-[:MUTATES]->(m:StateMutation) WHERE b.file_path IN $files "
-        "RETURN m.sig AS sig, m.uid AS m, b.uid AS b, b.fn_uid AS f",
-        {"files": files})}
-    base_guards = {r["fn"]: r for r in g.run(
-        "MATCH (f:Function {rev: 'base'})-[:ENTRY_BLOCK]->(:BasicBlock)-[:FLOWS_TO*0..60]->(b:BasicBlock)-[:GUARDED_BY]->(a:AuthGuard) "
-        "WHERE f.file_path IN $files RETURN f.qualname AS fn, collect(DISTINCT a.uid) AS guards, collect(DISTINCT a.name) AS names",
-        {"files": files})}
-    for sig, r in prop_unguarded.items():
-        if sig in base_muts and sig not in base_unguarded:
-            ctx_guard = base_guards.get(r["fn"], {})
+    base_reach = _pairs(g, "base", files, True)
+    base_open = _pairs(g, "base", files, False)
+    prop_reach = _pairs(g, ctx.rev, files, True)
+    prop_open = _pairs(g, ctx.rev, files, False)
+    base_guard_cache: Dict[str, List[dict]] = {}
+
+    def base_guards(f_uid: str) -> List[dict]:
+        if f_uid not in base_guard_cache:
+            base_guard_cache[f_uid] = g.run(_GUARDS_ON_THE_WAY, {"f": f_uid})
+        return base_guard_cache[f_uid]
+
+    dropped = set()
+    for key, r in prop_open.items():
+        if key in base_reach and key not in base_open:
+            base = base_reach[key]
+            names = sorted({x["name"] for x in base_guards(base["f"])})
+            dropped.add(key)
             out.append(Finding(
                 "G2_CFG", "AUTH_GUARD_DROPPED", "BLOCK",
-                f"{r['fn']} can now reach {r['call']} ({r['kind']}) without passing "
-                f"{', '.join(ctx_guard.get('names', [])) or 'an auth guard'}; the previous version guarded every path. "
-                f"Unit tests that mock the request user still pass.",
-                key=f"AUTH_GUARD_DROPPED:{sig}", witness=list(r["path"]) + [r["f"]],
-                context=[base_muts[sig]["m"], base_muts[sig]["b"], base_muts[sig]["f"]] + list(ctx_guard.get("guards", [])),
+                f"{r['fn']} can now reach {r['call']} ({r['kind']}){_where(r)} without passing "
+                f"{', '.join(names) or 'an auth guard'}; the previous version guarded every path. "
+                "Unit tests that mock the request user still pass.",
+                key=f"AUTH_GUARD_DROPPED:{key}", witness=list(r["path"]) + [r["f"]],
+                context=[base["m"], base["b"], base["f"]] + [x["uid"] for x in base_guards(base["f"])],
                 evidence={"function": r["fn"], "file": r["file"], "unguarded_lines": r["lines"],
-                          "previous_guards": ctx_guard.get("names", [])},
-                repair={"kind": "restore_guard", "guards": ctx_guard.get("names", []), "function": r["fn"]},
+                          "previous_guards": names, "mutation_host": r.get("host")},
+                repair={"kind": "restore_guard", "guards": names, "function": r["fn"]},
             ))
-        elif sig not in base_muts and r.get("requires_auth"):
+        elif key not in base_reach and r.get("requires_auth") and not g.run(
+                "MATCH (:BasicBlock)-[:CALLS]->(f:Function {uid: $f}) RETURN 1 AS x LIMIT 1", {"f": r["f"]}):
+            # Only entry points (functions nobody in the workspace calls) count;
+            # a helper's writes are checked through its callers.
             out.append(Finding(
                 "G2_CFG", "UNGUARDED_MUTATION", "WARN",
-                f"new mutation {r['call']} in {r['fn']} is reachable without an auth guard",
-                key=f"UNGUARDED_MUTATION:{sig}", witness=list(r["path"]) + [r["f"]],
+                f"new {r['kind']} call {r['call']}{_where(r)} in {r['fn']} is reachable without an auth guard",
+                key=f"UNGUARDED_MUTATION:{key}", witness=list(r["path"]) + [r["f"]],
                 evidence={"function": r["fn"], "lines": r["lines"]},
             ))
 
-    dropped = {f.key.split(":", 1)[1] for f in out if f.code == "AUTH_GUARD_DROPPED"}
-    prop_muts = {r["sig"]: r for r in g.run(
-        "MATCH (b:BasicBlock {rev: $rev})-[:MUTATES]->(m:StateMutation) WHERE b.file_path IN $files "
-        "RETURN m.sig AS sig, m.uid AS m, b.fn_uid AS f, b.uid AS b, m.call AS call, m.kind AS kind",
-        {"rev": ctx.rev, "files": files})}
-    escape_q = (
-        "MATCH (f:Function {uid: $f})-[:ENTRY_BLOCK]->(e:BasicBlock) "
-        "WHERE NOT EXISTS { (e)-[:GUARDED_BY]->(:AuthGuard {name: $g}) } "
-        "MATCH p = SHORTEST 1 (e)(()-[:FLOWS_TO]->(n:BasicBlock WHERE NOT EXISTS { (n)-[:GUARDED_BY]->(:AuthGuard {name: $g}) }))*"
-        "(b:BasicBlock)-[:MUTATES]->(m:StateMutation {uid: $m}) RETURN [x IN nodes(p) | x.uid] AS path LIMIT 1")
-    for sig, base in base_muts.items():
-        if sig in dropped or sig not in prop_muts:
+    for key, base in base_reach.items():
+        if key in dropped or key not in prop_reach or key in base_open:
             continue
-        guard_rows = g.run(
-            "MATCH (f:Function {uid: $f})-[:ENTRY_BLOCK]->(:BasicBlock)-[:FLOWS_TO*0..60]->(:BasicBlock)-[:GUARDED_BY]->(a:AuthGuard) "
-            "RETURN DISTINCT a.name AS name, a.uid AS uid", {"f": base["f"]})
-        for gr in guard_rows:
-            if g.run(escape_q, {"f": base["f"], "g": gr["name"], "m": base["m"]}):
+        prop = prop_reach[key]
+        for gr in base_guards(base["f"]):
+            if g.run(_ESCAPES_GUARD, {"f": base["f"], "g": gr["name"], "m": base["m"]}):
                 continue
-            prop = prop_muts[sig]
-            esc = g.run(escape_q, {"f": prop["f"], "g": gr["name"], "m": prop["m"]})
+            esc = g.run(_ESCAPES_GUARD, {"f": prop["f"], "g": gr["name"], "m": prop["m"]})
             if esc:
-                fn = sig.split("|")[0]
                 out.append(Finding(
                     "G2_CFG", "GUARD_WEAKENED", "BLOCK",
-                    f"{gr['name']} no longer runs on every path to {prop['call']} ({prop['kind']}) in {fn}; "
+                    f"{gr['name']} no longer runs on every path to {prop['call']} ({prop['kind']}){_where(prop)} in {prop['fn']}; "
                     "other guards remain, so the endpoint still looks protected",
-                    key=f"GUARD_WEAKENED:{sig}:{gr['name']}", witness=list(esc[0]["path"]) + [prop["f"]],
+                    key=f"GUARD_WEAKENED:{key}:{gr['name']}", witness=list(esc[0]["path"]) + [prop["f"]],
                     context=[base["m"], base["b"], base["f"], gr["uid"]],
-                    evidence={"function": fn, "guard": gr["name"]},
-                    repair={"kind": "restore_guard", "guards": [gr["name"]], "function": fn},
+                    evidence={"function": prop["fn"], "guard": gr["name"], "mutation_host": prop.get("host")},
+                    repair={"kind": "restore_guard", "guards": [gr["name"]], "function": prop["fn"]},
                 ))
 
     def sigs(label: str, rev: str) -> Dict[str, dict]:

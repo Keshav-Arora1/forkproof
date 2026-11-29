@@ -1,4 +1,4 @@
-"""Command line: ``forkproof demo | verify | fix | audit | bench | stats``.
+"""Command line: ``forkproof demo | verify | fix | audit | bench | studio | mcp | stats``.
 
 Exit codes: 0 SAFE, 4 WARN, 3 INCOMPLETE, 2 BLOCK, 1 error.
 """
@@ -135,6 +135,32 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_studio(args: argparse.Namespace) -> int:
+    from .engine import Workspace
+    from .studio import export_studio
+
+    if args.workspace:
+        ws = Workspace(args.workspace)
+        from .proposals import WorkflowChange
+
+        proposals = [WorkflowChange(p, t, title=f"workflow {p}") for p, (_, t) in ws.workflows.items()]
+    else:
+        from .demo import build_demo, scenarios
+
+        ws = Workspace(build_demo(args.demo_dir))
+        proposals = [s.proposal for s in scenarios()]
+    path = export_studio(ws, proposals, args.out)
+    print(f"studio written to {path}; serve it over http(s), for example: python -m http.server -d {Path(path).parent}")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp import serve
+
+    serve(args.workspace)
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     from .engine import Workspace
 
@@ -191,6 +217,16 @@ def main(argv: List[str] | None = None) -> int:
     b.add_argument("--seed", type=int, default=20261111)
     b.add_argument("--json", action="store_true")
     b.set_defaults(fn=cmd_bench)
+
+    st = sub.add_parser("studio", help="write the zero-install browser studio (Relate WASM) as one HTML file")
+    st.add_argument("--workspace", "-w", help="workspace to export; omit to export the demo with its scenarios")
+    st.add_argument("--demo-dir", default="forkproof_demo")
+    st.add_argument("--out", default="site/index.html")
+    st.set_defaults(fn=cmd_studio)
+
+    m = sub.add_parser("mcp", help="serve the verification tools to coding agents over MCP stdio")
+    m.add_argument("--workspace", "-w", required=True)
+    m.set_defaults(fn=cmd_mcp)
 
     s = sub.add_parser("stats", help="print graph counts and load timings")
     s.add_argument("--workspace", "-w", required=True)

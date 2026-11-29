@@ -7,6 +7,8 @@ It runs offline on a laptop, in Colab, or in Kaggle. No API key is needed. If yo
 ```
 pip install "git+https://github.com/YOUR_USER/forkproof.git"
 forkproof demo            # builds a sample company, verifies 11 agent proposals, writes forkproof_report.html
+forkproof studio          # writes site/index.html: the same checks re-run on Relate WASM in your browser
+forkproof mcp -w project  # lets Kiro, Claude Code, or Cursor call FORKPROOF before they edit
 ```
 
 Or open [`notebooks/forkproof_demo.ipynb`](notebooks/forkproof_demo.ipynb) in Colab or Kaggle. It needs only a free CPU runtime. In this repository's sandbox the notebook executes in about 35 seconds after the packages are installed.
@@ -16,7 +18,7 @@ Or open [`notebooks/forkproof_demo.ipynb`](notebooks/forkproof_demo.ipynb) in Co
 | Gate | Evidence it uses | Example from the demo |
 | --- | --- | --- |
 | Data reality | DuckDB profiles of every table and declared join | A revenue query joins line items. The join is declared 1:N, and the data shows up to 5 items per order. It also sums cents as dollars and lets 335 refunded orders through. FORKPROOF runs both the proposal and the canonical metric on the data: 121,152,743.00 against 357,300.45, a 339x error. |
-| Control flow | Tree-sitter control-flow graphs of Python and TypeScript, base and proposed side by side | A refactor drops `@require_auth` and `require_role`, swallows payment errors, and builds SQL from the order id. The project's mocked unit tests pass before and after. |
+| Control flow | Tree-sitter control-flow graphs of Python and TypeScript, base and proposed side by side, following calls into helpers | A refactor drops `@require_auth` and `require_role`, swallows payment errors, and builds SQL from the order id. The project's mocked unit tests pass before and after. Moving the write into a helper does not hide it. |
 | Concurrency | Breadth-first search over every interleaving of the workflow actors | Removing the invoice lock lets a retry and the original run both call `stripe.charge`. The counterexample is 4 steps long. |
 | Skill drift | Agent skills linked to the graph nodes they mention, pinned by content hash | A migration renames `invoices.total` to `invoices.total_cents` and retires `open_ar`. A skill still teaches both. FORKPROOF rewrites the skill's SQL, including `/ 100.0`, and re-verifies it. |
 | Observability | `eval`, dynamic imports, `getattr` dispatch, syntax errors, unprofiled tables | Returns INCOMPLETE instead of SAFE. |
@@ -27,7 +29,7 @@ Every verdict is one of SAFE, WARN, INCOMPLETE, or BLOCK. SAFE means every gate 
 
 1. The canonical store holds five layers in one Relate graph: ontology, data profiles, code, workflows, and skills. It is snapshotted, then hydrated into a fresh `:memory:` store in about 22 ms for the demo's 179 nodes.
 2. The proposal is applied to the fork only. A SQL proposal becomes a `ProposedQuery` subgraph parsed with sqlglot. A code change is ingested as a second revision next to the base. A workflow change is ingested as a proposed state graph.
-3. The gates run as Cypher 25 queries in the fork. The control-flow gate uses quantified path patterns with `SHORTEST 1` to find a path from a function's entry to a payment or write that avoids every auth guard.
+3. The gates run as Cypher 25 queries in the fork. The control-flow gate uses quantified path patterns with `SHORTEST 1` to find a path from a function's entry, through its blocks and into the helpers it calls, to a payment or write that avoids every auth guard.
 4. The witness subgraph is minimized. Edges are deleted one at a time in another fork, and a deletion is kept only if the gate still fires. The result is checked once more in a clean store and reported as `.gram` text.
 5. The fork is closed. The canonical store is never written during verification. `ws.commit(proposal)` refuses BLOCKed proposals.
 
@@ -69,6 +71,27 @@ forkproof audit  -w project                                            # model-c
 forkproof bench                                                         # generated suite plus ablations
 ```
 
+## Browser studio (zero install)
+
+`forkproof studio` writes one HTML file (`site/index.html`). The included GitHub Actions workflow publishes it to GitHub Pages on every push. Opened in a browser, it:
+
+- loads `@relate/relate-wasm` 1.4.0 in a dedicated worker and writes the canonical graph to OPFS (`opfs://forkproof-<workspace>`), reopening it on later visits; where OPFS is unavailable it says so and uses `:memory:`;
+- rebuilds any proposal's fork in the page (a copy of the OPFS store plus the proposal's delta) and replays every gate query the native engine ran. In a headless Chromium test, all 126 gate queries across the 11 demo proposals returned exactly the native rows; a fork took 52 to 84 ms;
+- model-checks workflow YAML you edit, with the graph built and searched in the page;
+- runs your own Cypher against a scratch fork.
+
+The browser does not parse SQL or source code. Proposals of those kinds are analyzed natively when the page is built, then re-verified in the browser by replay.
+
+## For coding agents: MCP
+
+`forkproof mcp -w project` serves seven tools over MCP stdio (revision 2025-06-18): `forkproof_schema`, `forkproof_verify_sql`, `forkproof_fix_sql`, `forkproof_verify_code`, `forkproof_verify_workflow`, `forkproof_verify_migration`, and `forkproof_find_metric`. Register it in Kiro (`.kiro/settings/mcp.json`), Claude Code, or Cursor:
+
+```json
+{"mcpServers": {"forkproof": {"command": "forkproof", "args": ["mcp", "-w", "/path/to/project"]}}}
+```
+
+The server tells the agent to verify every query, edit, and migration before applying it, to never apply a BLOCK, and to treat INCOMPLETE as not proven.
+
 ## Models: none, free, weak, or strong
 
 | Option | Key | Notes |
@@ -85,18 +108,18 @@ Keys are read from the environment at call time and are never written anywhere. 
 
 `forkproof bench` generates 162 cases from a fixed seed and freezes them with a SHA-256 manifest:
 
-- 150 cases across semantic metrics (40), data reality (40), refactors with green tests (40), and concurrency and skill drift (30). 54 of them are SAFE changes, so false blocks are measured.
+- 150 cases across semantic metrics (40), data reality (40), refactors with green tests (40), and concurrency and skill drift (30). 55 of them are SAFE changes, so false blocks are measured.
 - 12 cases where the only honest answer is INCOMPLETE.
 
 The suite then runs with one layer removed at a time. Results from this repository's sandbox (Linux x86_64, Python 3.11, relate-db 1.4.0):
 
 | System | Passed | False SAFE on unsafe cases | False BLOCK on safe cases | p50 latency |
 | --- | --- | --- | --- | --- |
-| FORKPROOF, all layers | 162/162 | 0 | 0/54 | 37 ms |
-| Metadata-only ontology (no data profiles, no observability gate) | 124/162 | 35 | 0/54 | 29 ms |
-| Without control-flow diffing | 132/162 | 28 | 0/54 | 36 ms |
-| Without interleaving search | 154/162 | 8 | 0/54 | 37 ms |
-| Without the observability gate | 150/162 | 9 | 0/54 | 37 ms |
+| FORKPROOF, all layers | 162/162 | 0 | 0/55 | 38 ms |
+| Metadata-only ontology (no data profiles, no observability gate) | 124/162 | 35 | 0/55 | 28 ms |
+| Without control-flow diffing | 133/162 | 26 | 0/55 | 36 ms |
+| Without interleaving search | 154/162 | 8 | 0/55 | 38 ms |
+| Without the observability gate | 150/162 | 9 | 0/55 | 38 ms |
 
 Read these numbers as a regression and ablation suite. The same authors wrote the cases and the gates, so 162/162 says the gates do what they were built to do. It says nothing about how FORKPROOF compares with other tools. The ablation rows show which layer catches which class of bug. The suite also earns its keep: its SAFE cases exposed a fan-out measurement bug that falsely blocked a plain N:1 join, which is now fixed.
 
@@ -110,7 +133,7 @@ Read these numbers as a regression and ablation suite. The same authors wrote th
 
 ## Limits
 
-- **Analysis depth.** Control flow is analyzed within each function. Calls to helpers are recorded as `CALLS` edges, but the gates do not follow them yet, so a write hidden inside a helper is not checked against the caller's guards. Python decorators and Express middleware count as guards on the function entry.
+- **Analysis depth.** Paths follow calls from changed functions into helpers, whether the helper is in a changed file or unchanged code. A change to a helper is checked through callers in the changed files, not through callers elsewhere. Calls are resolved by function name. Python decorators and Express middleware count as guards on the function entry.
 - **Name-based guards.** Guards and mutations are recognized by configurable name patterns (`code.auth_guards` in `forkproof.yaml`). An auth check named something else is invisible until you add it.
 - **Workflow model.** Workflows are a small step language, not extracted from code. The search is exhaustive within a 50,000-state budget and reports INCOMPLETE beyond it.
 - **Unit inference.** Units are inferred from column names and value distributions. Each inference carries its method and a confidence.
@@ -129,6 +152,8 @@ src/forkproof/
   engine.py      Workspace: load, verify, commit, impact, skill repair, vector audit
   agents.py      rule repair, OpenAI-compatible and Hugging Face agents, verify-and-repair loop
   viz/           self-contained HTML views for notebooks and reports
+  studio/        browser studio on @relate/relate-wasm: OPFS store, fork replay, workflow lab, Cypher console
+  mcp.py         MCP stdio server for coding agents
   bench.py       generated suite and ablations
   demo.py        sample workspace and scenarios
 notebooks/       Colab and Kaggle demo
