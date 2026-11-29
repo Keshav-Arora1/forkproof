@@ -378,7 +378,7 @@ window.FORKPROOF_STUDIO_BOOT = function (rid) {
   };
 
   window.FORKPROOF_AFTER_MOUNT = function (rootEl) {
-    const top = rootEl.querySelector(".fp-top");
+    const top = rootEl.querySelector(".fp-mast");
     top.appendChild(statusEl);
 
     const lab = h("section", { "class": "fp-panel", "aria-labelledby": rid + "-lab" });

@@ -87,8 +87,10 @@ def verdict_payload(v: Any) -> Dict[str, Any]:
         "title": v.proposal.get("title", v.proposal.get("kind", "")),
         "kind": v.proposal.get("kind", ""),
         "status": v.status,
-        "findings": [{"gate": f.gate, "code": f.code, "severity": f.severity, "message": f.message} for f in v.findings],
-        "impact": [i.get("text", "") for i in v.impact if i.get("ok", True)],
+        "findings": [{"gate": f.gate, "code": f.code, "severity": f.severity, "message": f.message,
+                      "witness": list(f.witness)} for f in v.findings],
+        "impact": [{"text": i.get("text", ""), "proposed": i.get("proposed"), "canonical": i.get("canonical"),
+                    "ratio": i.get("ratio"), "metric": i.get("metric")} for i in v.impact if i.get("ok", True)],
         "witness": {"nodes": [n["uid"] for n in w.nodes], "rels": [[r["s"], r["d"], r["t"]] for r in w.rels],
                     "gram": w.gram, "from": w.minimized_from, "lossless": w.lossless} if w else None,
         "witness_graph": graph_payload([{"uid": n["uid"], "labels": [n["label"]], "props": n["props"]} for n in w.nodes],
@@ -115,7 +117,7 @@ def _doc(body: str, payload: Dict[str, Any], mode: str, standalone: bool) -> str
         return inner
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            "<title>FORKPROOF report</title></head><body style=\"margin:0;background:#0f1418\">"
+            "<title>FORKPROOF report</title></head><body style=\"margin:0;background:#111816\">"
             f"{inner}</body></html>")
 
 
