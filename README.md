@@ -147,6 +147,14 @@ The suite then runs with one layer removed at a time. Results from this reposito
 
 Read these numbers as a regression and ablation suite. The same authors wrote the cases and the gates, so 162/162 says the gates do what they were built to do. It says nothing about how FORKPROOF compares with other tools. The ablation rows show which layer catches which class of bug. The suite also earns its keep: its SAFE cases exposed a fan-out measurement bug that falsely blocked a plain N:1 join, which is now fixed.
 
+## Algorithms
+
+- **Witness minimization by QuickXplain.** A failing gate hands back the node and edge ids it used. The minimizer reduces that to a 1-minimal core: removing any remaining element makes the finding disappear. It uses Junker's QuickXplain, a divide-and-conquer search that needs O(k log(n/k)) gate re-runs for a core of size k, instead of one re-run per element. The gates are monotone under element removal, which is exactly QuickXplain's precondition. Minimization never changes a verdict; it only shrinks the displayed proof, so it carries no correctness risk. On the demo it cuts, for example, capture-fast to 3 of 7 edges and the migration proof to 2 of 5. Every minimized proof is re-verified in a clean fork before it is shown, including the control-flow proofs, which carry one guarded base path so the before/after difference is reproducible on the subgraph alone.
+- **Symmetry-reduced model checking.** Two retry workers running the same steps produce states that differ only by swapping the workers. The interleaving search folds each state to the lexicographically smallest relabelling of interchangeable actor instances, a sound quotient for reachability of a bad state. On the invoice-capture workflow it explores 36 to 37 percent fewer states; where actors differ it changes nothing. It is verified to give identical verdicts and counterexamples to the exhaustive search on every concurrency case.
+- **Hybrid retrieval by reciprocal-rank fusion.** Metric lookup fuses two rankings, cosine over the vector index and BM25 over the full-text index, with RRF (sum of 1 / (60 + rank)), which is robust to the two scores living on different scales. The graph then audits each hit for deprecation, unit drift, and conflicting domains. Retrieval only orders candidates; the gates decide, so this cannot affect a verdict.
+
+Planned next: scoped dependency-slice forks, so verification latency stays flat as the canonical graph grows. This needs a per-gate slice that is provably complete for the absence-based gates (a naive slice would make `UNPROFILED_TABLE` fire on a table whose profile was sliced out), so it ships only once it is validated to match full-graph verdicts on every case.
+
 ## Relate features used
 
 - An embedded `:memory:` store per fork, created and closed in Python with `relate-db`. Canonical stores can also be a directory or a `.rl` file (`--store`).

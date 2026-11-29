@@ -504,21 +504,60 @@ class Workspace:
         return verdict
 
     # ------------------------------------------------------------- vectors
-    def find_metric(self, text: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Vector search over metric definitions, audited against the graph."""
+    def find_metric(self, text: str, k: int = 5, rrf_k: int = 60) -> List[Dict[str, Any]]:
+        """Hybrid retrieval over metric definitions, audited against the graph.
+
+        Fuses two rankings with reciprocal-rank fusion: cosine over the vector
+        index (meaning) and BM25 over the full-text index (wording). RRF score
+        is sum(1 / (rrf_k + rank)) across the rankers a metric appears in, which
+        is robust to the two scores living on different scales. The graph then
+        decides whether each hit is usable; retrieval only orders candidates.
+        """
         q = embed(text)
+        pool = max(k * 3, 10)
+        vec = self.graph.run(
+            "MATCH (m:MetricDef) SEARCH m IN (VECTOR INDEX vec_metric FOR $q LIMIT $n) SCORE AS score "
+            "RETURN m.id AS id, score ORDER BY score DESC", {"q": q, "n": pool})
+        try:
+            bm = self.graph.run(
+                "MATCH (m:MetricDef) SEARCH m IN (FULLTEXT INDEX ft_semantic FOR $t LIMIT $n) SCORE AS score "
+                "RETURN m.id AS id, score ORDER BY score DESC", {"t": text, "n": pool})
+        except Exception:
+            bm = []
+        fused: Dict[str, Dict[str, Any]] = {}
+        for ranker, rows_r in (("vector", vec), ("bm25", bm)):
+            for rank, r in enumerate(rows_r):
+                e = fused.setdefault(r["id"], {"id": r["id"], "rrf": 0.0, "vec_score": None, "bm25_rank": None})
+                e["rrf"] += 1.0 / (rrf_k + rank + 1)
+                if ranker == "vector":
+                    e["vec_score"] = r["score"]
+                else:
+                    e["bm25_rank"] = rank + 1
+        top = sorted(fused.values(), key=lambda e: -e["rrf"])[:k]
+        ids = [e["id"] for e in top]
+        if not ids:
+            return []
+        rank_of = {e["id"]: e for e in top}
         rows = self.graph.run(
             """
-            MATCH (m:MetricDef)
-            SEARCH m IN (VECTOR INDEX vec_metric FOR $q LIMIT $k) SCORE AS score
+            MATCH (m:MetricDef) WHERE m.id IN $ids
             OPTIONAL MATCH (m)-[:REPLACED_BY*1..3]->(c:MetricDef)
             WHERE coalesce(c.is_deprecated, false) = false
             OPTIONAL MATCH (m)-[:MEASURES]->(col:Column)-[:HAS_PROFILE]->(:ColumnProfile)-[:OBSERVED_UNIT]->(u:UnitSignature)
             OPTIONAL MATCH (m)-[:CONFLICTS_WITH]-(x:MetricDef)
-            RETURN m.id AS id, score, m.is_deprecated AS deprecated, m.unit AS unit, u.code AS observed_unit,
+            RETURN m.id AS id, m.is_deprecated AS deprecated, m.unit AS unit, u.code AS observed_unit,
                    c.id AS canonical, m.description AS description, collect(DISTINCT x.id) AS conflicts
-            ORDER BY score DESC
-            """, {"q": q, "k": k})
+            """, {"ids": ids})
+        merged = {r["id"]: r for r in rows}
+        rows = []
+        defaults = {"deprecated": False, "unit": None, "observed_unit": None, "canonical": None,
+                    "description": "", "conflicts": []}
+        for e in top:
+            r = {**defaults, "id": e["id"], **merged.get(e["id"], {})}
+            r["score"] = e["vec_score"] if e["vec_score"] is not None else 0.5
+            r["rrf"] = round(e["rrf"], 5)
+            r["bm25_rank"] = e["bm25_rank"]
+            rows.append(r)
         out = []
         top = rows[0]["id"] if rows else None
         for r in rows:

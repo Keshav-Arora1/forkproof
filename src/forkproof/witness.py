@@ -48,51 +48,98 @@ def _reproduces(g: Graph, keys: Set[str], check: Callable[[Graph], List[Finding]
     return keys <= found
 
 
+class _Oracle:
+    """Tests whether a chosen set of graph elements still makes the gate fire.
+
+    One element is a node (``("n", uid)``) or an edge (``("e", index)``). The
+    gates are monotone: adding elements can only add findings, never remove
+    them, which is exactly the precondition QuickXplain needs.
+    """
+
+    def __init__(self, snap: Snapshot, keys: Set[str], check: Callable[[Graph], List[Finding]]):
+        self.nodes = {n["uid"]: n for n in snap.nodes}
+        self.rels = list(snap.rels)
+        self.keys = keys
+        self.check = check
+        self.calls = 0
+
+    def fires(self, elements: List[Tuple[str, Any]]) -> bool:
+        self.calls += 1
+        keep_rels = [self.rels[e[1]] for e in elements if e[0] == "e"]
+        keep_nodes = {e[1] for e in elements if e[0] == "n"}
+        for r in keep_rels:  # an edge implies its endpoints
+            keep_nodes.add(r["s"])
+            keep_nodes.add(r["d"])
+        nodes = [self.nodes[u] for u in keep_nodes if u in self.nodes]
+        g = Graph(":memory:", name="witness-probe")
+        try:
+            g.hydrate(Snapshot(nodes=nodes, rels=keep_rels))
+            found = {f.key for f in self.check(g)}
+            return self.keys <= found
+        finally:
+            g.close()
+
+
+def _quickxplain(background: List[Tuple[str, Any]], candidates: List[Tuple[str, Any]],
+                 oracle: _Oracle) -> List[Tuple[str, Any]]:
+    """Junker's QuickXplain: the minimal subset of ``candidates`` that, with
+    ``background``, still makes the gate fire. O(k log(n/k)) oracle calls for a
+    minimal core of size k, versus O(n) for a one-at-a-time scan."""
+    if oracle.fires(background):
+        return []
+    if len(candidates) == 1:
+        return list(candidates)
+    mid = len(candidates) // 2
+    c1, c2 = candidates[:mid], candidates[mid:]
+    d1 = _quickxplain(background + c1, c2, oracle)
+    d2 = _quickxplain(background + d1, c1, oracle)
+    return d1 + d2
+
+
 def minimize(snap: Snapshot, keys: Set[str], check: Callable[[Graph], List[Finding]],
              pinned: Set[str], max_checks: int = 400) -> Tuple[Snapshot, Optional[bool]]:
+    """Shrink a witness to a 1-minimal core with QuickXplain.
+
+    This never changes a verdict: the gate already decided before the witness
+    was built. It only makes the displayed proof as small as the gate needs.
+    """
     if not keys:
         return snap, None
-    micro = Graph(":memory:", name="witness")
+    oracle = _Oracle(snap, keys, check)
+    if not oracle.fires([("n", n["uid"]) for n in snap.nodes] + [("e", i) for i in range(len(snap.rels))]):
+        return snap, False
+
+    # Background: pinned edges (and their endpoints) are always kept so the
+    # "before" side of a code diff survives. Candidates: everything else.
+    pinned_edges = [("e", i) for i, r in enumerate(snap.rels) if r["s"] in pinned and r["d"] in pinned]
+    pinned_set = set(pinned_edges)
+    edge_cands = [("e", i) for i in range(len(snap.rels)) if ("e", i) not in pinned_set]
+    node_cands = [("n", n["uid"]) for n in snap.nodes if n["uid"] not in pinned]
+    # Edges first (they pull in endpoints), then any standalone node a gate
+    # needs on its own (for example an unprofiled table, proven by absence).
+    background = list(pinned_edges) + [("n", u) for u in pinned]
+    core_edges = _quickxplain(background, edge_cands, oracle)
+    kept_endpoints = {snap.rels[e[1]]["s"] for e in core_edges} | {snap.rels[e[1]]["d"] for e in core_edges} | pinned
+    standalone = [n for n in node_cands if n[1] not in kept_endpoints]
+    core_nodes_extra = _quickxplain(background + core_edges + [("n", u) for u in kept_endpoints],
+                                    standalone, oracle) if standalone else []
+
+    keep_edge_idx = {e[1] for e in core_edges} | {i for i in range(len(snap.rels))
+                                                  if ("e", i) in pinned_set}
+    kept_rels = [snap.rels[i] for i in sorted(keep_edge_idx)]
+    keep_node_uids = ({snap.rels[i]["s"] for i in keep_edge_idx} | {snap.rels[i]["d"] for i in keep_edge_idx}
+                      | pinned | {e[1] for e in core_nodes_extra})
+    kept_nodes = [n for n in snap.nodes if n["uid"] in keep_node_uids]
+
+    final = Snapshot(nodes=kept_nodes, rels=kept_rels)
+    verify = Graph(":memory:", name="lossless-check")
     try:
-        micro.hydrate(snap)
-        if not _reproduces(micro, keys, check):
-            return snap, False
-        kept: List[Dict[str, Any]] = []
-        checks = 0
-        rels = sorted(snap.rels, key=lambda r: (r["t"], r["s"], r["d"]))
-        for rel in rels:
-            if checks >= max_checks or (rel["s"] in pinned and rel["d"] in pinned):
-                kept.append(rel)
-                continue
-            micro.run("MATCH (a:FP {uid: $s})-[r]->(b:FP {uid: $d}) WHERE type(r) = $t DELETE r", rel)
-            checks += 1
-            if _reproduces(micro, keys, check):
-                continue
-            micro.run("MATCH (a:FP {uid: $s}), (b:FP {uid: $d}) CREATE (a)-[x:$($t)]->(b) SET x = $p", rel)
-            kept.append(rel)
-        touched = {r["s"] for r in kept} | {r["d"] for r in kept} | pinned
-        candidates = [n for n in snap.nodes if n["uid"] not in touched]
-        nodes_kept = [n for n in snap.nodes if n["uid"] in touched]
-        for node in candidates:
-            if checks >= max_checks:
-                nodes_kept.append(node)
-                continue
-            micro.run("MATCH (n:FP {uid: $u}) DETACH DELETE n", {"u": node["uid"]})
-            checks += 1
-            if _reproduces(micro, keys, check):
-                continue
-            micro.run("CREATE (n:$($labels)) SET n = $props", {"labels": node["labels"], "props": node["props"]})
-            nodes_kept.append(node)
-        final = Snapshot(nodes=nodes_kept, rels=kept)
-        verify = Graph(":memory:", name="lossless-check")
-        try:
-            verify.hydrate(final)
-            lossless = _reproduces(verify, keys, check)
-        finally:
-            verify.close()
-        return final, lossless
+        verify.hydrate(final)
+        lossless = _reproduces(verify, keys, check)
     finally:
-        micro.close()
+        verify.close()
+    final.oracle_calls = oracle.calls  # type: ignore[attr-defined]
+    return final, lossless
 
 
 def _fmt(value: Any) -> str:

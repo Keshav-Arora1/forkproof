@@ -234,6 +234,27 @@ def _pairs(g: Graph, rev: str, files: List[str], any_path: bool) -> Dict[str, di
     return out
 
 
+def _cfg_base_context(g: Graph, f_uid: str, m_uid: str) -> List[str]:
+    """Node ids that let the subgraph recompute the base side of a guard drop.
+
+    The control-flow gate is differential, so a witness must carry one guarded
+    base path (entry to the mutation) and the guards on it. With that, re-running
+    the gate on the subgraph alone reproduces the exact before/after difference,
+    which is what makes the proof independently re-verifiable and minimizable.
+    """
+    uids = {f_uid, m_uid}
+    rows = g.run(
+        "MATCH (f:Function {uid: $f})-[:ENTRY_BLOCK]->(e:BasicBlock) "
+        "MATCH p = SHORTEST 1 (e)(()-[:FLOWS_TO|CALLS|ENTRY_BLOCK]->(n))*(b:BasicBlock)-[:MUTATES]->(m:StateMutation {uid: $m}) "
+        "RETURN [x IN nodes(p) | x.uid] AS path LIMIT 1", {"f": f_uid, "m": m_uid})
+    path = rows[0]["path"] if rows else []
+    uids.update(path)
+    if path:
+        for r in g.run("MATCH (b:BasicBlock)-[:GUARDED_BY]->(a:AuthGuard) WHERE b.uid IN $p RETURN a.uid AS a", {"p": path}):
+            uids.add(r["a"])
+    return sorted(uids)
+
+
 def _where(r: dict) -> str:
     host = (r.get("host") or "").split("#")[-1]
     return f" (inside helper {host})" if host and host != r["fn"] else ""
@@ -267,7 +288,7 @@ def gate_cfg(g: Graph, ctx: GateContext) -> List[Finding]:
                 f"{', '.join(names) or 'an auth guard'}; the previous version guarded every path. "
                 "Unit tests that mock the request user still pass.",
                 key=f"AUTH_GUARD_DROPPED:{key}", witness=list(r["path"]) + [r["f"]],
-                context=[base["m"], base["b"], base["f"]] + [x["uid"] for x in base_guards(base["f"])],
+                context=_cfg_base_context(g, base["f"], base["m"]),
                 evidence={"function": r["fn"], "file": r["file"], "unguarded_lines": r["lines"],
                           "previous_guards": names, "mutation_host": r.get("host")},
                 repair={"kind": "restore_guard", "guards": names, "function": r["fn"]},
@@ -297,7 +318,7 @@ def gate_cfg(g: Graph, ctx: GateContext) -> List[Finding]:
                     f"{gr['name']} no longer runs on every path to {prop['call']} ({prop['kind']}){_where(prop)} in {prop['fn']}; "
                     "other guards remain, so the endpoint still looks protected",
                     key=f"GUARD_WEAKENED:{key}:{gr['name']}", witness=list(esc[0]["path"]) + [prop["f"]],
-                    context=[base["m"], base["b"], base["f"], gr["uid"]],
+                    context=_cfg_base_context(g, base["f"], base["m"]) + [gr["uid"]],
                     evidence={"function": prop["fn"], "guard": gr["name"], "mutation_host": prop.get("host")},
                     repair={"kind": "restore_guard", "guards": [gr["name"]], "function": prop["fn"]},
                 ))
@@ -458,17 +479,20 @@ def gate_skills(g: Graph, ctx: GateContext) -> List[Finding]:
 def gate_opaque(g: Graph, ctx: GateContext) -> List[Finding]:
     out: List[Finding] = []
     if ctx.changed_files:
+        seen_opaque: Dict[str, dict] = {}
         for r in g.run(
             """
-            MATCH (f:Function {rev: $rev})-[:ENTRY_BLOCK]->(:BasicBlock)-[:FLOWS_TO*0..60]->(b:BasicBlock)-[:HAS_OPAQUE]->(o:OpaqueRegion)
+            MATCH pp = SHORTEST 1 (f:Function {rev: $rev})-[:ENTRY_BLOCK|FLOWS_TO|CALLS*0..60]->(b:BasicBlock)-[:HAS_OPAQUE]->(o:OpaqueRegion)
             WHERE f.file_path IN $files
-            RETURN DISTINCT f.uid AS f, f.qualname AS fn, b.uid AS b, o.uid AS o, o.opaque_kind AS kind,
-                   o.source_span AS span, o.reason AS reason
+            RETURN f.uid AS f, f.qualname AS fn, b.uid AS b, o.uid AS o, o.opaque_kind AS kind,
+                   o.source_span AS span, o.reason AS reason, [x IN nodes(pp) | x.uid] AS trace
             """, {"rev": ctx.rev, "files": ctx.changed_files}):
+            seen_opaque.setdefault(r["o"], r)
+        for r in seen_opaque.values():
             out.append(Finding(
                 "G0_OPAQUE", f"OPAQUE_{r['kind']}", "INCOMPLETE",
                 f"{r['fn']} reaches {r['span']}: {r['reason']}",
-                key=f"OPAQUE:{r['o']}", witness=[r["f"], r["b"], r["o"]], evidence={"span": r["span"]},
+                key=f"OPAQUE:{r['o']}", witness=list(r["trace"]), evidence={"span": r["span"]},
             ))
         for r in g.run("MATCH (s:SourceFile {rev: $rev}) WHERE s.path IN $files AND s.syntax_error = true RETURN s.uid AS s, s.path AS path",
                        {"rev": ctx.rev, "files": ctx.changed_files}):

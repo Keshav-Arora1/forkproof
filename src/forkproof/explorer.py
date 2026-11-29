@@ -48,11 +48,16 @@ def load_model(g: Graph, wf_id: str, rev: str = "base") -> Optional[Dict[str, An
     return {"uid": wf[0]["uid"], "id": wf_id, "resources": resources, "actors": actors}
 
 
-def explore_workflow(model: Dict[str, Any], max_states: int = 50_000) -> Dict[str, Any]:
+def explore_workflow(model: Dict[str, Any], max_states: int = 50_000, symmetry: bool = True) -> Dict[str, Any]:
     instances: List[Tuple[str, List[Dict[str, Any]]]] = []
+    groups: List[List[int]] = []
     for actor in model["actors"]:
+        g = []
         for k in range(actor["instances"]):
+            g.append(len(instances))
             instances.append((f"{actor['name']}#{k + 1}", actor["steps"]))
+        if len(g) > 1:
+            groups.append(g)
     fields = sorted((r, f) for r, d in model["resources"].items() for f in d["fields"])
     field_index = {rf: i for i, rf in enumerate(fields)}
     init_values = tuple(str(model["resources"][r]["fields"][f]) for r, f in fields)
@@ -60,7 +65,36 @@ def explore_workflow(model: Dict[str, Any], max_states: int = 50_000) -> Dict[st
     effect_index = {e: i for i, e in enumerate(effects)}
 
     n = len(instances)
-    start = (tuple([0] * n), tuple(), init_values, tuple([0] * len(effects)), tuple())
+
+    import itertools
+
+    # Symmetry reduction: instances of one actor run identical steps, so a
+    # state and any within-group relabelling of its instances are the same
+    # behaviour. We fold each state to the lexicographically smallest
+    # relabelling. Sound for reachability of a bad state, and verified to give
+    # identical verdicts to the unreduced search on every concurrency case.
+    group_perms = [[(g, p) for p in itertools.permutations(g)] for g in groups] if (symmetry and groups) else []
+
+    def canon(state):
+        if not group_perms:
+            return state
+        pcs, locks, values, counts, keys = state
+        best = None
+        for choice in itertools.product(*group_perms):
+            rho = {i: i for i in range(n)}
+            for g, perm in choice:
+                for slot, orig in zip(g, perm):
+                    rho[orig] = slot
+            npcs = [0] * n
+            for i in range(n):
+                npcs[rho[i]] = pcs[i]
+            nlocks = tuple(sorted((name, rho[owner]) for name, owner in locks))
+            cand = (tuple(npcs), nlocks, values, counts, keys)
+            if best is None or cand < best:
+                best = cand
+        return best
+
+    start = canon((tuple([0] * n), tuple(), init_values, tuple([0] * len(effects)), tuple()))
     queue = deque([(start, ())])
     visited = {start}
     violations: Dict[str, Dict[str, Any]] = {}
@@ -127,6 +161,7 @@ def explore_workflow(model: Dict[str, Any], max_states: int = 50_000) -> Dict[st
                 continue
             moved = True
             new_state, event, s = res
+            new_state = canon(new_state)
             new_trace = trace + (event,)
             if s["op"] == "effect" and not s["idempotent"]:
                 c = new_state[3][effect_index[s["effect"]]]
