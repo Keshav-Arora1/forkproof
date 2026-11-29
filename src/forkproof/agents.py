@@ -157,7 +157,7 @@ class RuleRepairAgent:
 PRESETS = {
     "ollama": ("http://localhost:11434/v1", "OLLAMA_API_KEY", "qwen2.5-coder:7b"),
     "lmstudio": ("http://localhost:1234/v1", "LMSTUDIO_API_KEY", "local-model"),
-    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.1-8b-instant"),
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-20b"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "meta-llama/llama-3.1-8b-instruct:free"),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.0-flash"),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini"),
@@ -183,6 +183,9 @@ class ChatClient:
         body = json.dumps({"model": self.model, "messages": messages, "temperature": temperature}).encode("utf-8")
         req = urllib.request.Request(self.base_url.rstrip("/") + "/chat/completions", data=body, method="POST",
                                      headers={"Content-Type": "application/json",
+                                              # Some gateways (Groq's Cloudflare front) reject the default
+                                              # urllib agent, so always send a real User-Agent.
+                                              "User-Agent": "forkproof/0.1 (+https://github.com/forkproof)",
                                               **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -190,7 +193,50 @@ class ChatClient:
         usage = data.get("usage") or {}
         self.tokens["prompt"] += int(usage.get("prompt_tokens", 0) or 0)
         self.tokens["completion"] += int(usage.get("completion_tokens", 0) or 0)
-        return data["choices"][0]["message"]["content"]
+        msg = data["choices"][0]["message"]
+        return msg.get("content") or msg.get("reasoning") or ""
+
+
+class RoutedClient:
+    """A ChatClient-shaped adapter over the rate-limited Router.
+
+    Bound to one (provider, model) for the arena. Set ``failover=True`` to let
+    it fall back to any other available model when its own provider errors.
+    """
+
+    def __init__(self, router: Any, provider: str, model: str, label: Optional[str] = None, failover: bool = False):
+        self.router = router
+        self.provider = provider
+        self.model = label or model
+        self._provider_id = provider
+        self._model_id = model
+        self.failover = failover
+        self.calls = 0
+        self.tokens = {"prompt": 0, "completion": 0}
+        self.last = {}
+
+    def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0) -> str:
+        order = [(self._provider_id, self._model_id)]
+        if self.failover:
+            from .providers import DEFAULT_MODELS
+
+            order += [(p, m) for p, m, _ in self.router.available_models(DEFAULT_MODELS)
+                      if (p, m) != (self._provider_id, self._model_id)]
+        last_err = None
+        for prov, model in order:
+            try:
+                budget = 900 if "gpt-oss" in model else 500
+                r = self.router.chat_with_retry(prov, model, messages, temperature=temperature, max_tokens=budget)
+            except Exception as exc:
+                last_err = exc
+                continue
+            self.calls += 1
+            u = r.get("usage") or {}
+            self.tokens["prompt"] += int(u.get("prompt_tokens", 0) or 0)
+            self.tokens["completion"] += int(u.get("completion_tokens", 0) or 0)
+            self.last = {"provider": r["provider"], "model": r["model"], "latency_ms": r["latency_ms"]}
+            return r["text"]
+        raise last_err if last_err else RuntimeError("no provider available")
 
 
 class HFClient:
@@ -216,18 +262,38 @@ def schema_brief(ws: Any) -> str:
     for r in ws.query("MATCH (t:Table)-[:HAS_COLUMN]->(c:Column) WITH t, collect(c.name) AS cols "
                       "RETURN t.name AS t, cols, t.description AS d ORDER BY t"):
         lines.append(f"  {r['t']}({', '.join(sorted(r['cols']))})  -- {r['d'] or ''}")
-    lines.append("Metrics:")
-    for r in ws.query("MATCH (m:MetricDef) RETURN m.id AS id, m.description AS d, m.is_deprecated AS dep ORDER BY id"):
-        lines.append(f"  {r['id']}{' (deprecated)' if r['dep'] else ''}: {r['d']}")
+    lines.append("")
+    lines.append("Metrics. Use the exact table, column, unit, and filters given; do not substitute another table.")
+    for r in ws.query(
+        "MATCH (m:MetricDef) "
+        "OPTIONAL MATCH (m)-[:MEASURES]->(c:Column) "
+        "OPTIONAL MATCH (m)-[:REPLACED_BY]->(rep:MetricDef) "
+        "RETURN m.id AS id, m.description AS d, m.is_deprecated AS dep, m.unit AS unit, m.aggregation AS agg, "
+        "c.fqn AS measures, rep.id AS replacement, "
+        "[ (m)-[rf:REQUIRES_FILTER]->() | rf.predicate ] AS filters ORDER BY m.id"):
+        if r["dep"]:
+            lines.append(f"  {r['id']}: deprecated, use {r['replacement']} instead.")
+            continue
+        parts = [f"  {r['id']}: {r['d']}"]
+        if r["measures"]:
+            parts.append(f"    {r['agg'] or 'SUM'}({r['measures']}), reported in {r['unit']}.")
+        if r["measures"] and (r["unit"] or "").lower() == "dollars" and str(r["measures"]).endswith("_cents"):
+            parts.append("    The column is in cents, so divide by 100.0 for dollars.")
+        if r["filters"]:
+            parts.append("    Required filters: " + "; ".join(sorted(r["filters"])) + ".")
+        lines.append("\n".join(parts))
     return "\n".join(lines)
 
 
 class ChatAgent:
     """Any chat model, strong or weak, driven by FORKPROOF feedback."""
 
-    def __init__(self, client: Any, name: Optional[str] = None):
+    def __init__(self, client: Any, name: Optional[str] = None, brief: Optional[str] = None):
         self.client = client
         self.name = name or getattr(client, "model", "chat model")
+        # Relate connections are thread-affine; a cached brief lets the agent
+        # run on a worker thread without touching the canonical connection.
+        self.brief = brief
 
     def _ask(self, task: str, brief: str, feedback: str = "", previous: str = "") -> str:
         system = ("You write one DuckDB SQL query. Reply with the query in a ```sql block and nothing else. "
@@ -242,13 +308,18 @@ class ChatAgent:
         m = _SQL_BLOCK.search(text)
         return (m.group(1) if m else text).strip().rstrip(";")
 
+    def _brief(self, ws: Any) -> str:
+        if self.brief is not None:
+            return self.brief
+        return schema_brief(ws) if ws else ""
+
     def first(self, task: str, ws: Any, metric: Optional[str] = None) -> SqlChange:
-        return SqlChange(self._ask(task, schema_brief(ws)), metric=metric, title=f"{self.name}: {task[:60]}")
+        return SqlChange(self._ask(task, self._brief(ws)), metric=metric, title=f"{self.name}: {task[:60]}")
 
     def revise(self, proposal: Any, verdict: Verdict, task: str = "", ws: Any = None) -> Tuple[Optional[Any], List[str]]:
         if not isinstance(proposal, SqlChange):
             return None, ["chat agent only revises SQL"]
-        sql = self._ask(task, schema_brief(ws) if ws else "", verdict.frontier.get("text", ""), proposal.sql)
+        sql = self._ask(task, self._brief(ws), verdict.frontier.get("text", ""), proposal.sql)
         return SqlChange(sql, metric=proposal.metric, title=f"{self.name}: revision"), ["model revision from witness feedback"]
 
 

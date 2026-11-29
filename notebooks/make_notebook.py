@@ -179,6 +179,35 @@ else:
 """)
 
 md("""
+## 6b. The arena: many free models at once, every answer verified
+
+If you set any of `GROQ_API_KEY`, `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`, `NVIDIA_API_KEY`, or
+`GEMINI_API_KEY`, this points every reachable free model at the same tasks and verifies each answer in a
+fork. The router keeps every provider under its rate limit, so a run of dozens of calls does not trip a
+QPM or TPM limit. The cell writes an interactive leaderboard and skips itself when no key is set.
+""")
+
+code("""
+import os
+from forkproof import Router, run_arena
+from forkproof.viz.arena import save_arena
+
+router = Router()
+if not router.providers:
+    print("No provider keys set; skipping. Set GROQ_API_KEY, CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID, "
+          "NVIDIA_API_KEY, or GEMINI_API_KEY to run the arena.")
+else:
+    print("providers:", ", ".join(router.providers))
+    result = run_arena(ws, router, max_rounds=3, workers=4, progress=True)
+    t = result["totals"]
+    print(f"\\n{t['guided_safe']}/{t['attempts']} reached a verified-safe query; "
+          f"{t['fixed_by_feedback']} were fixed by the witness; {t['errors']} errors.")
+    print("leaderboard HTML:", save_arena(result, "forkproof_arena.html"))
+    from IPython.display import HTML, display
+    display(HTML(save_arena(result, "forkproof_arena.html") and open("forkproof_arena.html").read()))
+""")
+
+md("""
 ## 7. Why vector search alone picks the wrong metric
 
 Relate's vector index returns the nearest metric definitions. Scores are Relate's rescaled cosine

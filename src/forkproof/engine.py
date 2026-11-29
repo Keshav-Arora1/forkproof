@@ -216,8 +216,16 @@ class Workspace:
                 self._apply(g, part, ctx, notes)
             return
         if isinstance(proposal, SqlChange):
-            analysis = analyze_sql(proposal.sql, self.sql_context(g))
             pid = proposal_id_for(proposal.sql)
+            try:
+                analysis = analyze_sql(proposal.sql, self.sql_context(g))
+            except Exception as exc:
+                b = Batch()
+                b.node(f"proposal:{pid}", "ProposedQuery", id=pid, sql=proposal.sql, parse_error=str(exc)[:300])
+                g.write(b)
+                ctx.proposal_uid = f"proposal:{pid}"
+                notes["parse_error"] = str(exc)[:300]
+                return
             known_metrics = {r["n"] for r in g.run("MATCH (m:MetricDef) RETURN m.id AS n")}
             g.write(proposal_batch(analysis, pid, proposal.metric, known_metrics))
             ctx.proposal_uid = f"proposal:{pid}"

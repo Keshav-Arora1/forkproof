@@ -68,6 +68,7 @@ forkproof verify -w project --migration migration.json
 forkproof fix    -w project --sql @query.sql --metric net_revenue      # repair from the witness until SAFE
 forkproof fix    -w project --task "weekly net revenue" --llm ollama   # let a model write it, FORKPROOF checks it
 forkproof audit  -w project                                            # model-check every workflow
+forkproof arena                                                        # free models attempt the tasks, all verified
 forkproof bench                                                         # generated suite plus ablations
 ```
 
@@ -103,6 +104,29 @@ The server tells the agent to verify every query, edit, and migration before app
 | OpenAI or any OpenAI-compatible endpoint | yours | `OPENAI_API_KEY`, or `FORKPROOF_BASE_URL` and `FORKPROOF_MODEL` |
 
 Keys are read from the environment at call time and are never written anywhere. The model only proposes. The gates decide, so a weak model's mistakes are caught and explained back to it.
+
+## The arena: many free models at once, every answer verified
+
+`forkproof arena` points a pool of free models at the same tasks and verifies every answer in a fork. It demonstrates the whole thesis in one run: a verifier plus the proof turns unreliable free models into ones that land on the correct, data-checked query.
+
+```
+forkproof arena                 # uses whichever of the keys below are set; writes forkproof_arena.html
+```
+
+| Provider | Keys | Set up |
+| --- | --- | --- |
+| Groq | `GROQ_API_KEY` | gpt-oss-20b/120b, qwen3 |
+| Cloudflare Workers AI | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | llama-3.3-70b, qwen2.5-coder-32b, mistral-small, granite |
+| NVIDIA NIM | `NVIDIA_API_KEY` | nemotron, laguna |
+| Gemini | `GEMINI_API_KEY` | gemini-flash-lite |
+
+The router in `forkproof/providers.py` gives every provider a thread-safe token bucket for requests per minute and, where the provider exposes it, tokens per minute, plus a daily budget (Cloudflare neurons). On a 429, a 503, or a timeout it puts the model on a short cooldown and the caller fails over. A real 10-model, 40-attempt run in this repository's sandbox finished with zero errors and stayed inside every free tier: 36 of 40 attempts reached a verified-safe query, 29 on the first try and 7 fixed by the witness after a blocked first attempt. `forkproof_arena.html` in the bundle is that run.
+
+```python
+from forkproof import Workspace, build_demo, Router, run_arena
+ws = Workspace(build_demo("demo"))
+result = run_arena(ws, Router())          # only the providers whose keys are set take part
+```
 
 ## Benchmark and ablations
 

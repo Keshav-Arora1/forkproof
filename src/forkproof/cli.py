@@ -1,4 +1,4 @@
-"""Command line: ``forkproof demo | verify | fix | audit | bench | studio | mcp | stats``.
+"""Command line: ``forkproof demo | verify | fix | audit | bench | arena | studio | mcp | stats``.
 
 Exit codes: 0 SAFE, 4 WARN, 3 INCOMPLETE, 2 BLOCK, 1 error.
 """
@@ -135,6 +135,43 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_arena(args: argparse.Namespace) -> int:
+    from .arena import run_arena
+    from .engine import Workspace
+    from .providers import Router
+    from .viz.arena import save_arena
+
+    router = Router()
+    if not router.providers:
+        print("No providers configured. Set any of GROQ_API_KEY, NVIDIA_API_KEY, GEMINI_API_KEY, "
+              "or CLOUDFLARE_API_TOKEN with CLOUDFLARE_ACCOUNT_ID.", file=sys.stderr)
+        return 1
+    if args.workspace:
+        ws = Workspace(args.workspace)
+    else:
+        from .demo import build_demo
+
+        ws = Workspace(build_demo(args.demo_dir))
+    print(f"providers: {', '.join(router.providers)}")
+    result = run_arena(ws, router, max_rounds=args.rounds, workers=args.workers, progress=not args.json)
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        t = result["totals"]
+        print(f"\n{t['guided_safe']}/{t['attempts']} attempts reached a verified-safe query "
+              f"({t['raw_safe']} on the first try, {t['fixed_by_feedback']} fixed by the witness, {t['errors']} errors)")
+        for r in result["leaderboard"]:
+            print(f"  {r['model']:<22} first {r['raw_safe']}/{r['tasks']}  guided {r['guided_safe']}/{r['tasks']}  "
+                  f"fixed {r['fixed_by_feedback']}  {int(r['avg_latency_ms'])}ms")
+    if args.report:
+        import json as _json
+
+        Path(args.out_json).write_text(_json.dumps(result, indent=2, default=str))
+        print("arena page:", save_arena(result, args.report))
+        print("arena data:", args.out_json)
+    return 0
+
+
 def cmd_studio(args: argparse.Namespace) -> int:
     from .engine import Workspace
     from .studio import export_studio
@@ -217,6 +254,16 @@ def main(argv: List[str] | None = None) -> int:
     b.add_argument("--seed", type=int, default=20261111)
     b.add_argument("--json", action="store_true")
     b.set_defaults(fn=cmd_bench)
+
+    ar = sub.add_parser("arena", help="free LLMs attempt the tasks; FORKPROOF verifies each and feeds the witness back")
+    ar.add_argument("--workspace", "-w", help="workspace to use; omit for the demo")
+    ar.add_argument("--demo-dir", default="forkproof_demo")
+    ar.add_argument("--rounds", type=int, default=3)
+    ar.add_argument("--workers", type=int, default=4)
+    ar.add_argument("--report", default="forkproof_arena.html", help="write the leaderboard HTML here")
+    ar.add_argument("--out-json", default="forkproof_arena.json")
+    ar.add_argument("--json", action="store_true")
+    ar.set_defaults(fn=cmd_arena)
 
     st = sub.add_parser("studio", help="write the zero-install browser studio (Relate WASM) as one HTML file")
     st.add_argument("--workspace", "-w", help="workspace to export; omit to export the demo with its scenarios")

@@ -36,6 +36,13 @@ def gate_reality(g: Graph, ctx: GateContext) -> List[Finding]:
     p = {"p": ctx.proposal_uid}
     out: List[Finding] = []
 
+    for r in g.run("MATCH (q:ProposedQuery {uid: $p}) WHERE q.parse_error IS NOT NULL RETURN q.parse_error AS e", p):
+        out.append(Finding(
+            "G1_REALITY", "SQL_PARSE_ERROR", "BLOCK",
+            f"the query is not valid SQL and did not parse: {r['e']}",
+            key="SQL_PARSE_ERROR", witness=[ctx.proposal_uid], evidence={"error": r["e"]}))
+        return out
+
     for r in g.run(
         """
         MATCH (q:ProposedQuery {uid: $p})-[:REFERENCES_METRIC]->(m:MetricDef)
