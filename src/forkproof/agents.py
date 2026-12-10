@@ -159,7 +159,7 @@ PRESETS = {
     "lmstudio": ("http://localhost:1234/v1", "LMSTUDIO_API_KEY", "local-model"),
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-20b"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "meta-llama/llama-3.1-8b-instruct:free"),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.0-flash"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-flash-lite-latest"),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-4o-mini"),
 }
 
@@ -225,8 +225,8 @@ class RoutedClient:
         last_err = None
         for prov, model in order:
             try:
-                budget = 900 if "gpt-oss" in model else 500
-                r = self.router.chat_with_retry(prov, model, messages, temperature=temperature, max_tokens=budget)
+                budget = 950 if any(k in model for k in ("gpt-oss", "nemotron", "qwen3")) else 500
+                r = self.router.chat_with_retry(prov, model, messages, attempts=4, temperature=temperature, max_tokens=budget)
             except Exception as exc:
                 last_err = exc
                 continue

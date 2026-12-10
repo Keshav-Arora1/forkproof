@@ -117,6 +117,7 @@ def _doc(body: str, payload: Dict[str, Any], mode: str, standalone: bool) -> str
         return inner
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<link rel=\"icon\" href=\"data:,\">"
             "<title>FORKPROOF report</title></head><body style=\"margin:0;background:#111816\">"
             f"{inner}</body></html>")
 

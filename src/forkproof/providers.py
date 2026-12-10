@@ -114,20 +114,22 @@ def build_providers(select: Optional[List[str]] = None) -> Dict[str, Provider]:
     out: Dict[str, Provider] = {}
     groq = os.environ.get("GROQ_API_KEY")
     if groq:
+        # Free-tier ceiling on Groq for these models is 8,000 TPM; serializing
+        # requests (concurrency=1) with a 5,000 TPM budget prevents burst 429s.
         out["groq"] = Provider("groq", "https://api.groq.com/openai/v1", groq,
-                               Limits(rpm=25, tpm=6000, concurrency=2))
+                               Limits(rpm=18, tpm=5000, concurrency=1))
     nvidia = os.environ.get("NVIDIA_API_KEY")
     if nvidia:
         out["nvidia"] = Provider("nvidia", "https://integrate.api.nvidia.com/v1", nvidia,
-                                 Limits(rpm=18, concurrency=3))
+                                 Limits(rpm=15, concurrency=2))
     gem = os.environ.get("GEMINI_API_KEY")
     if gem:
         out["gemini"] = Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", gem,
-                                 Limits(rpm=10, concurrency=2))
+                                 Limits(rpm=8, concurrency=1))
     cf_tok, cf_acc = os.environ.get("CLOUDFLARE_API_TOKEN"), os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     if cf_tok and cf_acc:
         out["cloudflare"] = Provider("cloudflare", f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/v1", cf_tok,
-                                     Limits(rpm=50, concurrency=4, daily_units=9000))
+                                     Limits(rpm=40, concurrency=2, daily_units=9000))
     if select:
         out = {k: v for k, v in out.items() if k in select}
     return out
@@ -168,7 +170,7 @@ class Router:
         return [m for m in models if m[0] in self.providers]
 
     def chat(self, provider: str, model: str, messages: List[Dict[str, str]], temperature: float = 0.0,
-             max_tokens: int = 500, max_wait: float = 45.0, extra_body: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+             max_tokens: int = 500, max_wait: float = 60.0, extra_body: Optional[Dict[str, object]] = None) -> Dict[str, object]:
         p = self.providers.get(provider)
         if p is None:
             raise ProviderError(f"provider {provider} not configured", retryable=False)
@@ -199,6 +201,10 @@ class Router:
                 ra = e.headers.get("Retry-After") if e.headers else None
                 retry_after = float(ra) if ra and ra.isdigit() else (8.0 if e.code in (429, 503) else 0.0)
                 if e.code in (429, 503):
+                    if "daily free allocation" in detail.lower():
+                        with p.lock:
+                            p.used_units = p.limits.daily_units or 1e9
+                        raise ProviderError(f"HTTP {e.code}: {detail}", retryable=False)
                     p.cool(max(retry_after, 8.0))
                 raise ProviderError(f"HTTP {e.code}: {detail}", retryable=e.code in (429, 500, 502, 503, 504), retry_after=retry_after)
             except (urllib.error.URLError, TimeoutError, OSError) as e:

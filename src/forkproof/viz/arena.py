@@ -142,6 +142,7 @@ def arena_html(result: Dict[str, Any], title: str = "FORKPROOF arena") -> str:
 """
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<link rel=\"icon\" href=\"data:,\">"
             f"<title>{_e(title)}</title><style>{css}</style></head>"
             f"<body style=\"margin:0;background:var(--ground, #111816)\"><div class=\"arena fp-root\">{body}</div></body></html>")
 

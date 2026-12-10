@@ -5,7 +5,7 @@ FORKPROOF verifies a change an AI agent proposes before anything real is touched
 It runs offline on a laptop, in Colab, or in Kaggle. No API key is needed. If you have a model, weak or strong, FORKPROOF feeds it the failure and lets it try again.
 
 ```
-pip install "git+https://github.com/YOUR_USER/forkproof.git"
+pip install "git+https://github.com/Keshav-Arora1/forkproof.git"
 forkproof demo            # builds a sample company, verifies 11 agent proposals, writes forkproof_report.html
 forkproof studio          # writes site/index.html: the same checks re-run on Relate WASM in your browser
 forkproof mcp -w project  # lets Kiro, Claude Code, or Cursor call FORKPROOF before they edit
@@ -77,9 +77,9 @@ forkproof bench                                                         # genera
 `forkproof studio` writes one HTML file (`site/index.html`). The included GitHub Actions workflow publishes it to GitHub Pages on every push. Opened in a browser, it:
 
 - loads `@relate/relate-wasm` 1.4.0 in a dedicated worker and writes the canonical graph to OPFS (`opfs://forkproof-<workspace>`), reopening it on later visits; where OPFS is unavailable it says so and uses `:memory:`;
-- rebuilds any proposal's fork in the page (a copy of the OPFS store plus the proposal's delta) and replays every gate query the native engine ran. In a headless Chromium test, all 126 gate queries across the 11 demo proposals returned exactly the native rows; a fork took 52 to 84 ms;
+- rebuilds any proposal's fork in the page (a copy of the OPFS store plus the proposal's delta) and replays every gate query the native engine ran. In headless Chromium verification, all 138 gate queries across the 11 demo proposals returned exactly the native rows (forks built in 74 to 128 ms);
 - model-checks workflow YAML you edit, with the graph built and searched in the page;
-- runs your own Cypher against a scratch fork.
+- runs your own Cypher (or any of the 5 one-click preset queries, including `SHORTEST 1` call-to-sink paths and measured join fan-out vs declared cardinality) against a scratch fork.
 
 The browser does not parse SQL or source code. Proposals of those kinds are analyzed natively when the page is built, then re-verified in the browser by replay.
 
@@ -99,7 +99,7 @@ The server tells the agent to verify every query, edit, and migration before app
 | --- | --- | --- |
 | `RuleRepairAgent` | none | Applies the gates' own repair hints. Fixes the demo's SQL, double-charge, and deadlock cases. |
 | Ollama or LM Studio | none | `ChatClient.preset("ollama", model="qwen2.5-coder:7b")` |
-| Hugging Face local | none | `HFClient("Qwen/Qwen2.5-Coder-1.5B-Instruct")` on a free Colab or Kaggle GPU. Install with `pip install "forkproof[hf] @ git+https://github.com/YOUR_USER/forkproof.git"`. |
+| Hugging Face local | none | `HFClient("Qwen/Qwen2.5-Coder-1.5B-Instruct")` on a free Colab or Kaggle GPU. Install with `pip install "forkproof[hf] @ git+https://github.com/Keshav-Arora1/forkproof.git"`. |
 | Groq, OpenRouter `:free`, Gemini | free tier | `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` |
 | OpenAI or any OpenAI-compatible endpoint | yours | `OPENAI_API_KEY`, or `FORKPROOF_BASE_URL` and `FORKPROOF_MODEL` |
 
@@ -120,7 +120,7 @@ forkproof arena                 # uses whichever of the keys below are set; writ
 | NVIDIA NIM | `NVIDIA_API_KEY` | nemotron, laguna |
 | Gemini | `GEMINI_API_KEY` | gemini-flash-lite |
 
-The router in `forkproof/providers.py` gives every provider a thread-safe token bucket for requests per minute and, where the provider exposes it, tokens per minute, plus a daily budget (Cloudflare neurons). On a 429, a 503, or a timeout it puts the model on a short cooldown and the caller fails over. A real 10-model, 40-attempt run in this repository's sandbox finished with zero errors and stayed inside every free tier: 36 of 40 attempts reached a verified-safe query, 29 on the first try and 7 fixed by the witness after a blocked first attempt. `forkproof_arena.html` in the bundle is that run.
+The router in `forkproof/providers.py` gives every provider a thread-safe token bucket for requests per minute and, where the provider exposes it, tokens per minute (serialized at 5,000 TPM on Groq so parallel workers never collide on its 8,000 TPM free ceiling), plus a daily budget (Cloudflare neurons). On a 429, a 503, or a timeout it puts the model on a short cooldown and fails over cleanly, stopping immediately if a provider reports its daily allocation exhausted. A real 10-model, 40-attempt run across Groq, Cloudflare Workers AI, NVIDIA NIM, and Gemini finished with zero errors and stayed inside every free tier: 35 of 40 attempts reached a verified-safe query, 31 on the first try and 4 fixed by the witness after a blocked first attempt. `forkproof_arena.html` in the bundle is that run.
 
 ```python
 from forkproof import Workspace, build_demo, Router, run_arena
@@ -151,7 +151,7 @@ Read these numbers as a regression and ablation suite. The same authors wrote th
 
 - **Witness minimization by QuickXplain.** A failing gate hands back the node and edge ids it used. The minimizer reduces that to a 1-minimal core: removing any remaining element makes the finding disappear. It uses Junker's QuickXplain, a divide-and-conquer search that needs O(k log(n/k)) gate re-runs for a core of size k, instead of one re-run per element. The gates are monotone under element removal, which is exactly QuickXplain's precondition. Minimization never changes a verdict; it only shrinks the displayed proof, so it carries no correctness risk. On the demo it cuts, for example, capture-fast to 3 of 7 edges and the migration proof to 2 of 5. Every minimized proof is re-verified in a clean fork before it is shown, including the control-flow proofs, which carry one guarded base path so the before/after difference is reproducible on the subgraph alone.
 - **Symmetry-reduced model checking.** Two retry workers running the same steps produce states that differ only by swapping the workers. The interleaving search folds each state to the lexicographically smallest relabelling of interchangeable actor instances, a sound quotient for reachability of a bad state. On the invoice-capture workflow it explores 36 to 37 percent fewer states; where actors differ it changes nothing. It is verified to give identical verdicts and counterexamples to the exhaustive search on every concurrency case.
-- **Hybrid retrieval by reciprocal-rank fusion.** Metric lookup fuses two rankings, cosine over the vector index and BM25 over the full-text index, with RRF (sum of 1 / (60 + rank)), which is robust to the two scores living on different scales. The graph then audits each hit for deprecation, unit drift, and conflicting domains. Retrieval only orders candidates; the gates decide, so this cannot affect a verdict.
+- **Hybrid retrieval by reciprocal-rank fusion.** Metric lookup fuses two rankings, cosine over the vector index and BM25 over the full-text index, with RRF (sum of 1 / (60 + rank)), which stays invariant to the two scores living on different scales. The graph then audits each hit for deprecation, unit drift, and conflicting domains. Retrieval only orders candidates; the gates decide, so this cannot affect a verdict.
 
 Planned next: scoped dependency-slice forks, so verification latency stays flat as the canonical graph grows. This needs a per-gate slice that is provably complete for the absence-based gates (a naive slice would make `UNPROFILED_TABLE` fire on a table whose profile was sliced out), so it ships only once it is validated to match full-graph verdicts on every case.
 
@@ -188,9 +188,10 @@ src/forkproof/
   mcp.py         MCP stdio server for coding agents
   bench.py       generated suite and ablations
   demo.py        sample workspace and scenarios
+tests/           pytest regression, invariant, MCP protocol, and rate-limiter suite
 notebooks/       Colab and Kaggle demo
 ```
 
-## License
+## License and Disclosure
 
-MIT. Built on Relate, DuckDB, sqlglot, and tree-sitter.
+MIT. Built on Relate, DuckDB, sqlglot, and tree-sitter. Built with AI coding agent assistance (Kiro Agent) and verified end-to-end with pytest, live free-tier model arena runs, and headless Chromium `@relate/relate-wasm` checks.

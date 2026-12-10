@@ -56,14 +56,18 @@ class _Oracle:
     them, which is exactly the precondition QuickXplain needs.
     """
 
-    def __init__(self, snap: Snapshot, keys: Set[str], check: Callable[[Graph], List[Finding]]):
+    def __init__(self, snap: Snapshot, keys: Set[str], check: Callable[[Graph], List[Finding]],
+                 max_checks: int = 400):
         self.nodes = {n["uid"]: n for n in snap.nodes}
         self.rels = list(snap.rels)
         self.keys = keys
         self.check = check
         self.calls = 0
+        self.max_checks = max_checks
 
     def fires(self, elements: List[Tuple[str, Any]]) -> bool:
+        if self.calls >= self.max_checks:
+            return False
         self.calls += 1
         keep_rels = [self.rels[e[1]] for e in elements if e[0] == "e"]
         keep_nodes = {e[1] for e in elements if e[0] == "n"}
@@ -87,6 +91,8 @@ def _quickxplain(background: List[Tuple[str, Any]], candidates: List[Tuple[str, 
     minimal core of size k, versus O(n) for a one-at-a-time scan."""
     if oracle.fires(background):
         return []
+    if not candidates:
+        return []
     if len(candidates) == 1:
         return list(candidates)
     mid = len(candidates) // 2
@@ -105,7 +111,7 @@ def minimize(snap: Snapshot, keys: Set[str], check: Callable[[Graph], List[Findi
     """
     if not keys:
         return snap, None
-    oracle = _Oracle(snap, keys, check)
+    oracle = _Oracle(snap, keys, check, max_checks=max_checks)
     if not oracle.fires([("n", n["uid"]) for n in snap.nodes] + [("e", i) for i in range(len(snap.rels))]):
         return snap, False
 

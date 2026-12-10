@@ -22,6 +22,13 @@
 .fp-root .fp-panel { padding: 20px 24px 26px; display: grid; gap: 12px; align-content: start; min-width: 0; }
 .fp-root .fp-panel + .fp-panel { border-left: 1px solid var(--rule); }
 .fp-root .fp-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.fp-root .fp-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fp-root .fp-chip {
+  min-height: 32px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--rule);
+  background: var(--panel); color: var(--ink-2); font-size: 12px;
+  transition: border-color 120ms ease-out, color 120ms ease-out, background-color 120ms ease-out;
+}
+.fp-root .fp-chip:hover { border-color: var(--amber); color: var(--ink); background: var(--panel-2); }
 .fp-root select {
   min-height: 40px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--rule); background: var(--panel);
   color: var(--ink); font: inherit; max-width: 100%;

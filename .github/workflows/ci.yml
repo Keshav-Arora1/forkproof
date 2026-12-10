@@ -13,7 +13,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install .
+      - run: pip install ".[dev]"
+      - name: Unit and protocol test suite
+        run: pytest -q
       - name: Demo scenarios match their expected verdicts
         run: forkproof demo --out demo --report report.html
       - name: Generated benchmark and ablations

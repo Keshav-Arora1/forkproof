@@ -417,9 +417,23 @@ window.FORKPROOF_STUDIO_BOOT = function (rid) {
 
     const con = h("section", { "class": "fp-panel", "aria-labelledby": rid + "-con" });
     con.appendChild(h("h2", { id: rid + "-con", text: "Cypher console" }));
-    con.appendChild(h("p", { "class": "fp-note", text: "Runs against a scratch fork of the canonical store, so writes are safe. Ctrl+Enter or Cmd+Enter runs." }));
+    con.appendChild(h("p", { "class": "fp-note", text: "Runs against a scratch fork of the canonical store, so writes are safe. Pick a preset or press Ctrl+Enter / Cmd+Enter." }));
+    const PRESET_QUERIES = [
+      ["Metrics & stored units", "MATCH (m:MetricDef)-[:MEASURES]->(c:Column)-[:HAS_PROFILE]->(:ColumnProfile)-[:OBSERVED_UNIT]->(u:UnitSignature)\nOPTIONAL MATCH (m)-[:REPLACED_BY]->(r:MetricDef)\nRETURN m.id AS metric, m.unit AS reported_in, c.fqn AS column, u.code AS stored_in, m.is_deprecated AS deprecated, r.id AS use_instead"],
+      ["Join fan-out vs declared", "MATCH (t:JoinTelemetry)-[:MEASURED_JOIN]->(j:JoinRule)\nRETURN j.name AS join_rule, j.declared_card AS declared, t.fanout_max AS max_fanout, round(t.fanout_avg * 100) / 100.0 AS avg_fanout, t.right_orphan_rows AS orphan_rows\nORDER BY t.fanout_max DESC"],
+      ["Call-to-sink paths (QPP)", "MATCH p = SHORTEST 1 (f:Function {rev: 'base'})-[:ENTRY_BLOCK|FLOWS_TO|CALLS*0..30]->(:BasicBlock)-[:MUTATES]->(m:StateMutation)\nRETURN f.qualname AS fn, m.kind AS kind, m.call AS sink, size(nodes(p)) AS path_nodes\nORDER BY fn, sink"],
+      ["Skill hash pins", "MATCH (sk:AgentSkill)-[d:DEPENDS_ON_REF]->(target:FP)\nRETURN sk.file_path AS skill, d.kind AS kind, d.ref AS ref, left(d.pinned_hash, 8) AS pinned, left(target.sha, 8) AS current"],
+      ["Graph inventory", "MATCH (n:FP) UNWIND labels(n) AS lbl WITH lbl WHERE lbl <> 'FP'\nRETURN lbl AS label, count(*) AS nodes\nORDER BY nodes DESC"]
+    ];
+    const chips = h("div", { "class": "fp-chips", role: "group", "aria-label": "Sample Cypher queries" });
     const q = h("textarea", { "class": "fp-code", rows: "6", spellcheck: "false", "aria-label": "Cypher query" });
-    q.value = "MATCH (m:MetricDef)-[:MEASURES]->(c:Column)-[:HAS_PROFILE]->(:ColumnProfile)-[:OBSERVED_UNIT]->(u:UnitSignature)\nOPTIONAL MATCH (m)-[:REPLACED_BY]->(r:MetricDef)\nRETURN m.id AS metric, m.unit AS reported_in, c.fqn AS column, u.code AS stored_in, m.is_deprecated AS deprecated, r.id AS use_instead";
+    q.value = PRESET_QUERIES[0][1];
+    PRESET_QUERIES.forEach(function (item) {
+      const chip = h("button", { "class": "fp-chip", type: "button", text: item[0] });
+      chip.addEventListener("click", function () { q.value = item[1]; runQuery(); });
+      chips.appendChild(chip);
+    });
+    con.appendChild(chips);
     const qrun = h("button", { "class": "fp-btn", type: "button", text: "Run query" });
     const qout = h("div", { "class": "fp-live-out", "aria-live": "polite" });
     function runQuery() {

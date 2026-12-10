@@ -36,7 +36,7 @@ notebook settings so `pip` can install packages.
 """)
 
 code("""
-REPO = "https://github.com/YOUR_USER/forkproof"  # set this to where the repo lives
+REPO = "https://github.com/Keshav-Arora1/forkproof"  # set this to where the repo lives
 
 import importlib.util, subprocess, sys
 if importlib.util.find_spec("forkproof") is None:
