@@ -4,6 +4,8 @@ FORKPROOF verifies a change an AI agent proposes before anything real is touched
 
 It runs offline on a laptop, in Colab, or in Kaggle. No API key is needed. If you have a model, weak or strong, FORKPROOF feeds it the failure and lets it try again.
 
+> **Pinned Versions (Verified):** Browser Studio pins **`@relate/relate-wasm@1.4.0`** (`src/forkproof/studio/__init__.py`). Python core targets **`relate-db>=1.4.0`** (`pyproject.toml`, Python `>=3.9`), verified green in CI on **`relate-db==1.6.0`** (for strict baseline lock, `pip install relate-db==1.4.0` or `pip install -e .`).
+
 ```
 pip install "git+https://github.com/Keshav-Arora1/forkproof.git"
 forkproof demo            # builds a sample company, verifies 11 agent proposals, writes forkproof_report.html
