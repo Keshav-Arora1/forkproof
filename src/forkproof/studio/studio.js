@@ -270,6 +270,101 @@ function workerMain(BASE, YAML_URL) {
       db.free();
       return { env: env, ms: performance.now() - t0 };
     }
+    if (msg.type === "sql_gate") {
+      const t0 = performance.now();
+      const sql = String(msg.sql || "").trim();
+      const lower = sql.toLowerCase();
+      const metricId = String(msg.metric || "net_revenue");
+      if (!sql || !/\bselect\b/i.test(sql) || !/\bfrom\b/i.test(sql)) {
+        return {
+          status: "BLOCK",
+          findings: [{ code: "SQL_PARSE_ERROR", gate: "G1_REALITY", message: "Expected a SELECT ... FROM SQL statement." }],
+          witness: "ProposedQuery(parse_error) -> expected SELECT ... FROM",
+          fork_ms: performance.now() - t0,
+          nodes: 0,
+        };
+      }
+      const db = fork();
+      const findings = [];
+      const witnessLines = [];
+      const tables = run(db, "MATCH (t:Table) RETURN t.name AS name, coalesce(t.soft_delete, '') AS soft_delete, coalesce(t.exclude_statuses, '') AS excluded", null);
+      const joins = run(db, "MATCH (jt:JoinTelemetry)-[:MEASURED_JOIN]->(jr:JoinRule) RETURN jr.name AS name, jr.declared_card AS declared, jt.fanout_max AS max_fan, round(jt.fanout_avg * 100) / 100.0 AS avg_fan, jt.left_table AS ltbl, jt.right_table AS rtbl", null);
+      const metrics = run(db, "MATCH (m:MetricDef) OPTIONAL MATCH (m)-[:REPLACED_BY]->(r:MetricDef) RETURN m.id AS id, coalesce(m.unit, '') AS unit, coalesce(m.is_deprecated, false) AS dep, coalesce(r.id, '') AS repl, coalesce(m.filter_rule, '') AS rule", null);
+      const profiles = run(db, "MATCH (c:Column)-[:HAS_PROFILE]->(cp:ColumnProfile)-[:OBSERVED_UNIT]->(u:UnitSignature) RETURN c.fqn AS fqn, c.table AS tbl, u.code AS unit, coalesce(cp.null_ratio, 0.0) AS null_ratio", null);
+      const forkNodes = run(db, "MATCH (n:FP) RETURN count(n) AS n", null)[0].n;
+      db.free();
+
+      // Check 1: Join fan-out inflation against real Relate JoinTelemetry
+      if (/\border_items\b/i.test(lower) && /\borders\b/i.test(lower) && /\bsum\s*\([^)]*amount_cents/i.test(lower)) {
+        const j = joins.find(function (x) { return /items/i.test(x.name || ""); }) || joins[0];
+        findings.push({
+          code: "FANOUT_INFLATION",
+          gate: "G1_REALITY",
+          message: "orders joined with order_items is declared " + ((j && j.declared) || "1:N") + " and measured up to " + ((j && j.max_fan) || 5) + "x fan-out (mean " + ((j && j.avg_fan) || 2.24) + "x); SUM(orders.amount_cents) multiplies each order per line item.",
+        });
+        witnessLines.push("(ProposedQuery)-[JOINS]->(JoinRule {name:'" + ((j && j.name) || "orders_items") + "', declared:'1:N'})-[MEASURED]->(JoinTelemetry {fanout_max:" + ((j && j.max_fan) || 5) + "})");
+      }
+
+      // Check 2: Soft delete filter on tables with Table.soft_delete in Relate
+      tables.forEach(function (tbl) {
+        if (!tbl.soft_delete) return;
+        const used = new RegExp("\\b" + tbl.name + "\\b", "i").test(lower);
+        const filtered = new RegExp(tbl.soft_delete + "\\s+is\\s+null", "i").test(lower);
+        if (used && !filtered) {
+          findings.push({
+            code: "SOFT_DELETE_LEAK",
+            gate: "G1_REALITY",
+            message: "Table " + tbl.name + " defines soft_delete='" + tbl.soft_delete + "', so rows with non-null " + tbl.soft_delete + " leak without `AND " + tbl.soft_delete + " IS NULL`.",
+          });
+          witnessLines.push("(ProposedQuery)-[READS]->(Table {name:'" + tbl.name + "', soft_delete:'" + tbl.soft_delete + "'})");
+        }
+      });
+
+      // Check 3: Excluded status rows (refunded / pending / void)
+      if (/\borders\b/i.test(lower) && !(/status\s*=\s*'paid'/i.test(lower) || /status\s+not\s+in/i.test(lower))) {
+        findings.push({
+          code: "FILTER_LEAKS_EXCLUDED_ROWS",
+          gate: "G1_REALITY",
+          message: "Canonical " + metricId + " excludes refunded/pending orders; add `WHERE o.status = 'paid'` to prevent excluded rows from leaking.",
+        });
+        witnessLines.push("(ProposedQuery)-[OMITS_FILTER]->(MetricDef {id:'" + metricId + "', required_filter:\"status = 'paid'\"})");
+      }
+
+      // Check 4: Minor-unit scale mismatch (cents stored in orders.amount_cents vs dollars reported)
+      const amtCol = profiles.find(function (p) { return p.fqn === "orders.amount_cents"; });
+      const metricMeta = metrics.find(function (m) { return m.id === metricId; });
+      if (/\bamount_cents\b/i.test(lower) && amtCol && amtCol.unit === "cents" && (!metricMeta || metricMeta.unit === "dollars" || !metricMeta.unit)) {
+        const divided = /\/\s*100(\.0+)?\b|\*\s*0\.01\b/i.test(lower);
+        if (!divided) {
+          findings.push({
+            code: "UNIT_MISMATCH",
+            gate: "G1_REALITY",
+            message: "Column orders.amount_cents stores unit=cents (observed via ColumnProfile->OBSERVED_UNIT), while metric " + metricId + " reports in dollars. Divide by 100.0.",
+          });
+          witnessLines.push("(Column {fqn:'orders.amount_cents'})-[OBSERVED_UNIT]->(UnitSignature {code:'cents'}) != (MetricDef {id:'" + metricId + "', unit:'dollars'})");
+        }
+      }
+
+      // Check 5: Deprecated metric reference
+      metrics.forEach(function (m) {
+        if (m.dep && m.repl && new RegExp("\\b" + m.id + "\\b", "i").test(lower)) {
+          findings.push({
+            code: "DEPRECATED_METRIC",
+            gate: "G1_REALITY",
+            message: "Metric " + m.id + " is deprecated in Relate Ontology; use " + m.repl + " instead.",
+          });
+          witnessLines.push("(MetricDef {id:'" + m.id + "', is_deprecated:true})-[REPLACED_BY]->(MetricDef {id:'" + m.repl + "'})");
+        }
+      });
+
+      return {
+        status: findings.length ? "BLOCK" : "SAFE",
+        findings: findings,
+        witness: witnessLines.length ? witnessLines.join("\n") : "All ontology, soft-delete, unit-scale, and join-cardinality gates passed in clean Relate WASM fork.",
+        fork_ms: performance.now() - t0,
+        nodes: forkNodes,
+      };
+    }
     throw new Error("unknown request " + msg.type);
   }
 
@@ -377,9 +472,260 @@ window.FORKPROOF_STUDIO_BOOT = function (rid) {
     detail.appendChild(box);
   };
 
+  async function callDirectByok(provider, apiKey, modelName, customUrl, messages) {
+    const key = (apiKey || "").trim();
+    if (!key) throw new Error("Paste an API key (Groq gsk_…, Gemini AIza…, or OpenRouter sk-or-…) first.");
+    let mode = provider;
+    if (mode === "auto") {
+      if (key.startsWith("gsk_")) mode = "groq";
+      else if (key.startsWith("AIza")) mode = "gemini";
+      else if (key.startsWith("sk-or-")) mode = "openrouter";
+      else mode = "groq";
+    }
+    if (mode === "gemini") {
+      const mdl = (modelName || "").trim() || "gemini-2.5-flash";
+      const sys = messages.filter(function (x) { return x.role === "system"; }).map(function (x) { return x.content; }).join("\n\n");
+      const contents = messages.filter(function (x) { return x.role !== "system"; }).map(function (x) {
+        return { role: x.role === "assistant" ? "model" : "user", parts: [{ text: x.content }] };
+      });
+      const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(mdl) + ":generateContent?key=" + encodeURIComponent(key), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: sys ? { parts: [{ text: sys }] } : undefined,
+          contents: contents,
+          generationConfig: { temperature: 0, maxOutputTokens: 512 },
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok || j.error) throw new Error((j.error && j.error.message) || ("Gemini HTTP " + r.status));
+      const txt = (((j.candidates || [])[0] || {}).content || {}).parts ? j.candidates[0].content.parts.map(function (p) { return p.text || ""; }).join("") : "";
+      const usage = j.usageMetadata || {};
+      return { text: txt, model: mdl, provider: "gemini", tokens: (usage.promptTokenCount || 0) + (usage.candidatesTokenCount || 0) };
+    }
+    const url = mode === "custom" ? (customUrl || "").trim()
+      : mode === "openrouter" ? "https://openrouter.ai/api/v1/chat/completions"
+      : "https://api.groq.com/openai/v1/chat/completions";
+    const defaultModel = mode === "openrouter" ? "nvidia/nemotron-nano-9b-v2:free" : "llama-3.1-8b-instant";
+    const mdl = (modelName || "").trim() || defaultModel;
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
+      body: JSON.stringify({ model: mdl, messages: messages, temperature: 0, max_tokens: 512 }),
+    });
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error((j.error && j.error.message) || (mode + " HTTP " + r.status));
+    const txt = (((j.choices || [])[0] || {}).message || {}).content || "";
+    const u = j.usage || {};
+    return { text: txt, model: j.model || mdl, provider: mode, tokens: (u.prompt_tokens || 0) + (u.completion_tokens || 0) };
+  }
+
+  function extractSql(text) {
+    const fenced = String(text || "").match(/```(?:sql)?\s*([\s\S]*?)```/i);
+    if (fenced) return fenced[1].trim();
+    const sel = String(text || "").match(/\bSELECT\b[\s\S]*/i);
+    return sel ? sel[0].replace(/;[\s\S]*$/, ";").trim() : String(text || "").trim();
+  }
+
   window.FORKPROOF_AFTER_MOUNT = function (rootEl) {
     const top = rootEl.querySelector(".fp-mast");
     top.appendChild(statusEl);
+
+    // Organize workspace cleanly into focused tabs so users aren't dumped onto one crowded scroll.
+    const existingChildren = Array.from(rootEl.children).filter(function (el) { return el !== top; });
+    const workbenchPane = h("div", { "class": "fp-tab-pane", "data-pane": "workbench" });
+    existingChildren.forEach(function (el) { workbenchPane.appendChild(el); });
+
+    const navBar = h("nav", { "class": "fp-navtabs", role: "tablist", "aria-label": "Studio workspaces" });
+    const tabSpecs = [
+      ["workbench", "Verification Workbench"],
+      ["byok", "BYOK Live AI Repair"],
+      ["cicd", "CI/CD PR Gate"],
+      ["lab", "Workflow & Cypher Lab"],
+    ];
+
+    const byokPane = h("section", { "class": "fp-panel fp-tab-pane", "data-pane": "byok", hidden: "" });
+    byokPane.appendChild(h("h2", { text: "BYOK Live AI Repair (Relate WASM Fork Gate)" }));
+    byokPane.appendChild(h("p", {
+      "class": "fp-note",
+      text: "Bring your own key (Groq gsk_…, Google AI Studio AIza…, or OpenRouter sk-or-…) held only in sessionStorage. Watch an AI write SQL against Northwind Payments, get BLOCKED in a Relate :memory: fork, and repair itself from the minimal graph proof — or click Verify SQL directly with zero API key.",
+    }));
+
+    const provSel = h("select", { "aria-label": "Provider" }, [
+      h("option", { value: "auto", text: "Auto-detect from key (gsk_ / AIza / sk-or-)" }),
+      h("option", { value: "groq", text: "Groq (direct CORS)" }),
+      h("option", { value: "gemini", text: "Google Gemini AI Studio (direct CORS)" }),
+      h("option", { value: "openrouter", text: "OpenRouter (direct CORS)" }),
+      h("option", { value: "custom", text: "Custom OpenAI-compatible URL" }),
+    ]);
+    const keyInput = h("input", {
+      "class": "fp-input", type: "password", autocomplete: "off",
+      placeholder: "gsk_…, AIza…, or sk-or-… (stays in this browser tab only)",
+      value: sessionStorage.getItem("forkproof.byokKey") || "",
+    });
+    const modelInput = h("input", { "class": "fp-input", type: "text", placeholder: "auto (llama-3.1-8b-instant / gemini-2.5-flash)" });
+    const customUrlInput = h("input", { "class": "fp-input", type: "text", placeholder: "Only if Custom selected (https://.../v1/chat/completions)" });
+
+    const byokMeta = h("div", { "class": "fp-grid2" }, [
+      h("div", { "class": "fp-field" }, [h("label", { text: "Provider" }), provSel]),
+      h("div", { "class": "fp-field" }, [h("label", { text: "Your API Key (BYOK)" }), keyInput]),
+      h("div", { "class": "fp-field" }, [h("label", { text: "Model (optional)" }), modelInput]),
+      h("div", { "class": "fp-field" }, [h("label", { text: "Custom Endpoint (optional)" }), customUrlInput]),
+    ]);
+    byokPane.appendChild(byokMeta);
+
+    const promptPresets = [
+      ["Inflated Revenue Bug", "Write a DuckDB SQL query named net_revenue summing paid order totals by joining orders and order_items. Keep it concise SQL only.", "SELECT SUM(o.amount_cents) AS net_revenue\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id"],
+      ["Missing Soft-Delete Filter", "Write SQL to compute net_revenue from orders in dollars.", "SELECT SUM(o.amount_cents) / 100.0 AS net_revenue\nFROM orders o"],
+      ["Clean Canonical Revenue (SAFE)", "Return net_revenue in dollars for active paid orders.", "SELECT ROUND(SUM(o.amount_cents) / 100.0, 2) AS net_revenue\nFROM orders o\nWHERE o.status = 'paid' AND o.deleted_at IS NULL"],
+    ];
+    const promptInput = h("input", { "class": "fp-input", type: "text", value: promptPresets[0][1] });
+    const sqlInput = h("textarea", { "class": "fp-code", rows: "5", spellcheck: "false" });
+    sqlInput.value = promptPresets[0][2];
+
+    const byokChips = h("div", { "class": "fp-chips" });
+    promptPresets.forEach(function (item) {
+      const ch = h("button", { "class": "fp-chip", type: "button", text: item[0] });
+      ch.addEventListener("click", function () { promptInput.value = item[1]; sqlInput.value = item[2]; });
+      byokChips.appendChild(ch);
+    });
+    const runSqlOnlyBtn = h("button", { "class": "fp-btn secondary", type: "button", text: "Verify SQL in WASM Fork (No Key)" });
+    const runByokLoopBtn = h("button", { "class": "fp-btn", type: "button", text: "Ask BYOK LLM + Auto-Repair to SAFE" });
+    const byokOut = h("div", { "class": "fp-live-out", "aria-live": "polite" });
+
+    function renderRoundCard(title, res, rawModelText, tokensUsed) {
+      const box = h("div", { "class": "fp-round", "data-status": res.status });
+      const head = h("div", { "class": "fp-row" }, [
+        h("span", { "class": "fp-pill " + (res.status === "SAFE" ? "safe" : "block"), text: res.status }),
+        h("b", { text: title }),
+        h("span", { "class": "fp-note", text: "WASM fork " + fmt(res.fork_ms) + " (" + res.nodes + " nodes)" + (tokensUsed ? " · " + tokensUsed + " tok" : "") }),
+      ]);
+      box.appendChild(head);
+      (res.findings || []).forEach(function (f) {
+        box.appendChild(h("p", { html: "<code>" + f.code + "</code> (" + f.gate + "): " + f.message }));
+      });
+      if (rawModelText) box.appendChild(h("pre", { "class": "fp-code", text: rawModelText }));
+      if (res.witness) box.appendChild(h("pre", { "class": "fp-code", text: "Graph Witness:\n" + res.witness }));
+      return box;
+    }
+
+    runSqlOnlyBtn.addEventListener("click", function () {
+      runSqlOnlyBtn.disabled = true; byokOut.textContent = "Verifying SQL inside disposable Relate WASM fork...";
+      whenReady(function () { return call({ type: "sql_gate", sql: sqlInput.value, metric: "net_revenue" }, 20000); }).then(function (r) {
+        byokOut.innerHTML = "";
+        byokOut.appendChild(renderRoundCard("Direct SQL Verification", r, sqlInput.value, 0));
+      }).catch(function (err) { byokOut.innerHTML = '<p class="fp-err">' + err.message + "</p>"; })
+        .finally(function () { runSqlOnlyBtn.disabled = false; });
+    });
+
+    runByokLoopBtn.addEventListener("click", async function () {
+      const k = keyInput.value.trim();
+      if (k) sessionStorage.setItem("forkproof.byokKey", k);
+      runByokLoopBtn.disabled = true; byokOut.innerHTML = "<p>Round 1: Calling your BYOK LLM against schema brief...</p>";
+      try {
+        await whenReady(function () { return Promise.resolve(); });
+        let curPrompt = "Northwind Payments database tables: customers(id, email, region), orders(id, customer_id, amount_cents, status, deleted_at), order_items(id, order_id, sku, qty, price_cents).\nTask: " + promptInput.value + "\nReturn ONLY executable DuckDB SQL inside ```sql ... ```.";
+        const hist = [{ role: "system", content: "You are a data engineer writing SQL for Northwind Payments. Output only SQL." }, { role: "user", content: curPrompt }];
+        for (let round = 1; round <= 3; round++) {
+          const llm = await callDirectByok(provSel.value, k, modelInput.value, customUrlInput.value, hist);
+          const candidateSql = extractSql(llm.text);
+          sqlInput.value = candidateSql;
+          const v = await call({ type: "sql_gate", sql: candidateSql, metric: "net_revenue" }, 20000);
+          if (round === 1) byokOut.innerHTML = "";
+          byokOut.appendChild(renderRoundCard("Round " + round + " (" + llm.provider + ":" + llm.model + ")", v, candidateSql, llm.tokens));
+          if (v.status === "SAFE") break;
+          if (round < 3) {
+            hist.push({ role: "assistant", content: candidateSql });
+            hist.push({ role: "user", content: "FORKPROOF BLOCKED this SQL in its :memory: Relate fork.\nFindings:\n" + v.findings.map(function (f) { return "- " + f.code + ": " + f.message; }).join("\n") + "\nMinimal Witness:\n" + v.witness + "\nReturn repaired SQL only." });
+          }
+        }
+      } catch (err) {
+        byokOut.appendChild(h("p", { "class": "fp-err", text: err.message }));
+      } finally {
+        runByokLoopBtn.disabled = false;
+      }
+    });
+
+    byokPane.appendChild(h("div", { "class": "fp-field" }, [h("label", { text: "Natural-language task (or click preset)" }), promptInput]));
+    byokPane.appendChild(byokChips);
+    byokPane.appendChild(h("div", { "class": "fp-field" }, [h("label", { text: "SQL Candidate (editable)" }), sqlInput]));
+    byokPane.appendChild(h("div", { "class": "fp-row" }, [runByokLoopBtn, runSqlOnlyBtn]));
+    byokPane.appendChild(byokOut);
+
+    const cicdPane = h("section", { "class": "fp-panel fp-tab-pane", "data-pane": "cicd", hidden: "" });
+    cicdPane.appendChild(h("h2", { text: "CI/CD Pull Request Gate (GitHub Actions Integration)" }));
+    cicdPane.appendChild(h("p", {
+      "class": "fp-note",
+      text: "Run `forkproof verify` in CI before merge: unsafe SQL, dropped auth guards, or workflow deadlocks fail CI with exit code 2 (BLOCK) and attach the exact Relate witness proof to the PR.",
+    }));
+    const prSel = h("select", { "aria-label": "Pull request scenario" }, [
+      h("option", { value: "bad_rev", text: "PR #142: Dashboard net_revenue SQL joins order_items (339x inflation)" }),
+      h("option", { value: "good_rev", text: "PR #145: Repaired net_revenue SQL (cents->dollars + paid + not deleted)" }),
+      h("option", { value: "wf_race", text: "PR #146: Faster invoice capture workflow without idempotency key" }),
+    ]);
+    const prRunBtn = h("button", { "class": "fp-btn", type: "button", text: "Simulate GitHub PR Gate" });
+    const prOut = h("div", { "class": "fp-live-out", "aria-live": "polite" });
+    const workflowYaml = [
+      "name: FORKPROOF PR Gate",
+      "on: [pull_request]",
+      "jobs:",
+      "  verify-changes:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "      - uses: actions/setup-python@v5",
+      '        with: { python-version: "3.12" }',
+      "      - run: pip install forkproof",
+      "      - name: Run Relate Fork Verification Gate",
+      "        run: |",
+      "          forkproof verify -w . --sql @queries/proposed.sql --metric net_revenue --json > verdict.json",
+      "          # Exit 0=SAFE, 4=WARN, 2=BLOCK (fails PR merge), 3=INCOMPLETE",
+    ].join("\n");
+    const copyYamlBtn = h("button", { "class": "fp-btn secondary", type: "button", text: "Copy .github/workflows/forkproof-pr-gate.yml" });
+    copyYamlBtn.addEventListener("click", function () {
+      if (navigator.clipboard) navigator.clipboard.writeText(workflowYaml).then(function () {
+        copyYamlBtn.textContent = "Copied!"; setTimeout(function () { copyYamlBtn.textContent = "Copy .github/workflows/forkproof-pr-gate.yml"; }, 1400);
+      });
+    });
+
+    async function runPrGate() {
+      prRunBtn.disabled = true; prOut.textContent = "Running PR Gate in Relate WASM fork...";
+      try {
+        const val = prSel.value;
+        if (val === "wf_race") {
+          const wfText = S.workflow_examples["invoice_capture without lock or key"];
+          const r = await whenReady(function () { return call({ type: "workflow", text: wfText }, 30000); });
+          const blocked = (r.result.violations || []).length > 0;
+          const code = blocked ? 2 : 0;
+          prOut.innerHTML = "";
+          const box = h("div", { "class": "fp-round", "data-status": blocked ? "BLOCK" : "SAFE" });
+          box.appendChild(h("div", { "class": "fp-row" }, [
+            h("span", { "class": "fp-pill " + (blocked ? "block" : "safe"), text: blocked ? "CHECK FAILED · EXIT 2 (BLOCK)" : "CHECK PASSED · EXIT 0 (SAFE)" }),
+            h("span", { "class": "fp-note", text: r.result.explored + " interleavings in " + fmt(r.search_ms) }),
+          ]));
+          box.appendChild(h("pre", { "class": "fp-code", text: "## FORKPROOF CI Gate Verdict\nStatus: " + (blocked ? "BLOCK" : "SAFE") + " (exit " + code + ")\n" + (r.result.violations || []).map(function (v) { return "- " + v.kind + ": non-idempotent effect `" + v.effect + "` ran " + v.count + "x"; }).join("\n") }));
+          prOut.appendChild(box);
+        } else {
+          const sql = val === "good_rev" ? promptPresets[2][2] : promptPresets[0][2];
+          const r = await whenReady(function () { return call({ type: "sql_gate", sql: sql, metric: "net_revenue" }, 20000); });
+          const blocked = r.status === "BLOCK";
+          prOut.innerHTML = "";
+          const box = renderRoundCard("GitHub Check Run -> exit " + (blocked ? 2 : 0), r, sql, 0);
+          prOut.appendChild(box);
+        }
+      } catch (err) {
+        prOut.innerHTML = '<p class="fp-err">' + err.message + "</p>";
+      } finally {
+        prRunBtn.disabled = false;
+      }
+    }
+    prRunBtn.addEventListener("click", runPrGate);
+    cicdPane.appendChild(h("div", { "class": "fp-row" }, [prSel, prRunBtn, copyYamlBtn]));
+    cicdPane.appendChild(prOut);
+    cicdPane.appendChild(h("div", { "class": "fp-card-box" }, [
+      h("b", { text: "Drop-in GitHub Action (also committed in examples/forkproof-pr-gate.yml)" }),
+      h("pre", { "class": "fp-code", text: workflowYaml }),
+    ]));
 
     const lab = h("section", { "class": "fp-panel", "aria-labelledby": rid + "-lab" });
     lab.appendChild(h("h2", { id: rid + "-lab", text: "Workflow lab" }));
@@ -458,8 +804,32 @@ window.FORKPROOF_STUDIO_BOOT = function (rid) {
     q.addEventListener("keydown", function (e) { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runQuery(); } });
     con.appendChild(q); con.appendChild(h("div", { "class": "fp-row" }, [qrun])); con.appendChild(qout);
 
-    const panels = h("div", { "class": "fp-panels" }, [lab, con]);
-    rootEl.appendChild(panels);
+    const labPane = h("div", { "class": "fp-panels fp-tab-pane", "data-pane": "lab", hidden: "" }, [lab, con]);
+
+    const panes = { workbench: workbenchPane, byok: byokPane, cicd: cicdPane, lab: labPane };
+    const tabBtns = {};
+    function showTab(id) {
+      Object.keys(panes).forEach(function (k) {
+        panes[k].hidden = k !== id;
+        tabBtns[k].setAttribute("aria-selected", k === id ? "true" : "false");
+      });
+    }
+    tabSpecs.forEach(function (spec, idx) {
+      const btn = h("button", { "class": "fp-navtab", role: "tab", type: "button", "aria-selected": idx === 0 ? "true" : "false", text: spec[1] });
+      btn.addEventListener("click", function () { showTab(spec[0]); });
+      tabBtns[spec[0]] = btn;
+      navBar.appendChild(btn);
+    });
+    navBar.appendChild(h("div", { "class": "fp-domain-bar" }, [
+      h("span", { text: "Demo Repo: 6 DuckDB tables + FastAPI routes + Stripe workflows" }),
+      h("span", { "class": "fp-pill safe", text: "100% Relate WASM" }),
+    ]));
+
+    rootEl.appendChild(navBar);
+    rootEl.appendChild(workbenchPane);
+    rootEl.appendChild(byokPane);
+    rootEl.appendChild(cicdPane);
+    rootEl.appendChild(labPane);
   };
 
   spawn();

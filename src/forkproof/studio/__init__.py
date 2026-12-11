@@ -121,8 +121,10 @@ def export_studio(ws: Any, proposals: List[Any], path: str = "site/index.html", 
 
     name = store_name or ("forkproof-" + "".join(c if c.isalnum() else "-" for c in (ws.spec.get("ontology", {}).get("id") or "workspace"))[:40])
     stats = ws.stats()
+    raw_name = ws.spec.get("ontology", {}).get("name") or "workspace"
+    display_title = title or f"Sandbox Workspace: {raw_name.replace(' domain model', '')} (Sample Repo: SQL · Code · Workflows · Skills)"
     payload = {
-        "title": title or (ws.spec.get("ontology", {}).get("name") or "workspace"),
+        "title": display_title,
         "graph": graph_payload(snap.nodes, snap.rels),
         "verdicts": [verdict_payload(v) for v in verdicts],
         "stats": {"counts": stats["counts"], "load_ms": stats["load_ms"], "tables": stats["tables"],

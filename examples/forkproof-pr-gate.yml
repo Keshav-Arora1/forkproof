@@ -1,0 +1,43 @@
+# Drop into .github/workflows/forkproof-pr-gate.yml in any repository.
+# Runs FORKPROOF verification in a disposable Relate :memory: fork before merge.
+name: FORKPROOF PR Gate
+
+on:
+  pull_request:
+    paths:
+      - "queries/**"
+      - "src/**"
+      - "workflows/**"
+      - "skills/**"
+      - "forkproof.yaml"
+
+jobs:
+  verify-changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FORKPROOF
+        run: pip install forkproof
+
+      - name: Verify changed SQL / workflows / code in Relate fork
+        id: gate
+        continue-on-error: true
+        run: |
+          set +e
+          forkproof verify -w . --sql @queries/proposed.sql --metric net_revenue --json > verdict.json
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          cat verdict.json
+          # Exit 0 = SAFE, 4 = WARN, 2 = BLOCK (violation proven), 3 = INCOMPLETE
+          test "$rc" -eq 0 -o "$rc" -eq 4
+
+      - name: Enforce Gate Verdict
+        if: steps.gate.outcome == 'failure'
+        run: |
+          echo "::error::FORKPROOF blocked merge (exit=${{ steps.gate.outputs.exit_code }}). See minimal graph witness in verdict.json."
+          exit 1

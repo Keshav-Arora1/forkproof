@@ -27,6 +27,17 @@ jobs:
           print(r)
           assert r["false_safe"] == 0, "a risky case was marked SAFE"
           PY
+      - name: CI/CD PR Gate smoke test (BLOCK naive SQL vs SAFE repaired SQL)
+        run: |
+          set +e
+          forkproof verify -w demo --sql "SELECT SUM(o.amount_cents) AS net_revenue FROM orders o JOIN order_items oi ON oi.order_id = o.id" --metric net_revenue --json > gate_block.json
+          rc_bad=$?
+          forkproof verify -w demo --sql "SELECT ROUND(SUM(o.amount_cents) / 100.0, 2) AS net_revenue FROM orders o WHERE o.status = 'paid' AND o.deleted_at IS NULL" --metric net_revenue --json > gate_safe.json
+          rc_ok=$?
+          set -e
+          echo "Bad SQL exit=$rc_bad (expect 2 BLOCK), Good SQL exit=$rc_ok (expect 0 SAFE)"
+          test "$rc_bad" -eq 2
+          test "$rc_ok" -eq 0
       - uses: actions/upload-artifact@v4
         with:
           name: results-${{ matrix.python }}
